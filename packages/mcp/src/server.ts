@@ -147,10 +147,18 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
       title: 'Get recent errors',
       description:
         'List recent error spans (status ERROR or HTTP >= 500) with their captured ' +
-        'stack traces, newest first. Optionally filter by service or a recent time window.',
+        'stack traces, most recently STARTED first. Optionally filter by service or a ' +
+        'recent time window. The returned `timestamp` is when the failing request ' +
+        'started (span start), not when the sidecar ingested it — the same axis ' +
+        'list_recent_traces and get_trace report.',
       inputSchema: {
         service: z.string().optional().describe('Restrict to one service name'),
-        withinMinutes: z.number().optional().describe('Only errors within the last N minutes'),
+        withinMinutes: z
+          .number()
+          .optional()
+          .describe(
+            'Only errors whose request STARTED within the last N minutes (span start, not ingest time)',
+          ),
         limit: z.number().optional().describe('Max errors to return (default 50)'),
       },
     },
@@ -244,7 +252,13 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
       inputSchema: {
         groupBy: z.string().describe('Field to group by (e.g. "route", "statusCode", "service")'),
         filter: z.string().optional().describe('search_logs filter grammar to narrow first'),
-        withinMinutes: z.number().optional().describe('Only events within the last N minutes'),
+        withinMinutes: z
+          .number()
+          .optional()
+          .describe(
+            'Only events that HAPPENED within the last N minutes — span start for spans, ' +
+              'emit time for logs (not sidecar ingest time)',
+          ),
       },
     },
     (args) => run(() => aggregate(client, args)),
@@ -269,7 +283,13 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
             exists: z.boolean().optional().describe('true: at least one; false: none'),
           })
           .describe('Provide exactly one expectation'),
-        withinMinutes: z.number().optional().describe('Only events within the last N minutes'),
+        withinMinutes: z
+          .number()
+          .optional()
+          .describe(
+            'Only events that HAPPENED within the last N minutes — span start for spans, ' +
+              'emit time for logs (not sidecar ingest time)',
+          ),
       },
     },
     (args) => run(() => assertTelemetry(client, args)),
@@ -316,8 +336,10 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
       title: 'Get a run’s events',
       description:
         'Return only the events belonging to a labeled run (from begin_run), newest first — ' +
-        'so overlapping/parallel repros don’t bleed into each other. Matches the run label ' +
-        'exactly; an unknown or never-stamped label returns an empty run (no error).',
+        'so overlapping/parallel repros don’t bleed into each other. Ordered by when each ' +
+        'event happened (span start for spans, emit time for logs), so a run that flushed ' +
+        'in one batch still reads in true order and repeated calls agree. Matches the run ' +
+        'label exactly; an unknown or never-stamped label returns an empty run (no error).',
       inputSchema: {
         label: z.string().describe('The run label to scope to (from begin_run)'),
       },

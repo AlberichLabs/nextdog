@@ -159,3 +159,160 @@ describe('assert', () => {
     ).rejects.toBeInstanceOf(SidecarUnavailableError);
   });
 });
+
+/**
+ * #108 — `withinMinutes` on `aggregate` and `assert` means "when the thing
+ * HAPPENED", resolved per event type: span start for spans, emit time for logs.
+ * (Contract decision (a), answered by Christopher on the issue 2026-07-24.)
+ */
+describe('aggregate + assert withinMinutes axis (#108)', () => {
+  function nano(ms: number): string {
+    return `${BigInt(ms) * 1_000_000n}n`;
+  }
+
+  /** A span that STARTED at `startMs` and was INGESTED at `ingestMs`. */
+  function timedSpan(route: string, startMs: number, ingestMs: number): SidecarEvent {
+    return {
+      type: 'span',
+      timestamp: ingestMs,
+      data: {
+        traceId: `trace-${route}`,
+        spanId: `span-${route}`,
+        name: `GET ${route}`,
+        kind: 'SERVER',
+        startTimeUnixNano: nano(startMs),
+        endTimeUnixNano: nano(ingestMs),
+        serviceName: 'web',
+        status: { code: 'ERROR' },
+        statusCode: 500,
+        attributes: { 'http.route': route, 'http.status_code': 500 },
+      },
+    };
+  }
+
+  /** A log, which carries its own emit timestamp (already correct). */
+  function timedLog(route: string, emitMs: number): SidecarEvent {
+    return {
+      type: 'log',
+      timestamp: emitMs,
+      data: {
+        traceId: `trace-${route}`,
+        level: 'error',
+        message: `failed ${route}`,
+        serviceName: 'web',
+        attributes: { 'http.route': route },
+      },
+    };
+  }
+
+  describe('aggregate', () => {
+    it('excludes a span that STARTED outside the window but was ingested inside it', async () => {
+      const now = Date.now();
+      const events = [
+        timedSpan('/slow-old', now - 9 * 60_000, now - 60_000),
+        timedSpan('/fresh', now - 60_000, now - 30_000),
+      ];
+      const { groups } = await aggregate(client(events), { groupBy: 'route', withinMinutes: 5 });
+      const keys = groups.map((g) => g.key);
+      expect(keys).toContain('/fresh');
+      expect(keys).not.toContain('/slow-old');
+    });
+
+    it('keeps logs on their own emit timestamp — they are already correct', async () => {
+      const now = Date.now();
+      const events = [timedLog('/logged', now - 2 * 60_000), timedLog('/stale', now - 20 * 60_000)];
+      const { groups } = await aggregate(client(events), { groupBy: 'route', withinMinutes: 5 });
+      const keys = groups.map((g) => g.key);
+      expect(keys).toEqual(['/logged']);
+    });
+
+    it('does NOT widen the sidecar query — ingest >= span start, so no margin is needed', async () => {
+      const now = Date.now();
+      const { fetchImpl, calls } = makeFetch([timedSpan('/r', now - 60_000, now - 30_000)]);
+      await aggregate(new SidecarClient({ fetchImpl }), { groupBy: 'route', withinMinutes: 5 });
+
+      const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
+      if (!sent) throw new Error('expected an /api/events call');
+      const since = Number(sent.searchParams.get('since'));
+      expect(now - since).toBeGreaterThanOrEqual(5 * 60_000);
+      expect(now - since).toBeLessThan(5 * 60_000 + 1_000);
+    });
+
+    it('a span straddling the window boundary is out while its log inside it is in', async () => {
+      // The documented consequence of contract (a) for a MIXED query: a request that
+      // began 9 minutes ago and logged 2 minutes ago is outside a 5-minute window but
+      // its log is inside one. Both statements are individually true under "when the
+      // thing happened" — pinned here so the behavior is a decision, not a surprise.
+      const now = Date.now();
+      const events = [
+        timedSpan('/straddler', now - 9 * 60_000, now - 60_000),
+        timedLog('/straddler-log', now - 2 * 60_000),
+      ];
+      const { groups } = await aggregate(client(events), { groupBy: 'route', withinMinutes: 5 });
+      expect(groups.map((g) => g.key)).toEqual(['/straddler-log']);
+    });
+  });
+
+  describe('assert', () => {
+    it('does not let a stale slow span flip a pass into a fail (the verify verb)', async () => {
+      // The sharp case: an agent has fixed the bug and asks "no 500s on /checkout in
+      // the last 5 minutes?". A pre-fix request that STARTED 9 minutes ago but only
+      // flushed 1 minute ago is inside the ingest window and outside the real one, so
+      // the ingest axis reports the fix as failed when it worked.
+      const now = Date.now();
+      const stalePreFix = timedSpan('/checkout', now - 9 * 60_000, now - 60_000);
+
+      const res = await assertTelemetry(client([stalePreFix]), {
+        filter: 'route:/checkout statusCode:500',
+        expect: { exists: false },
+        withinMinutes: 5,
+      });
+      expect(res.pass).toBe(true);
+      expect(res.actual).toBe(0);
+    });
+
+    it('does not let a stale slow span hide a real failure either', async () => {
+      // The mirror image, so the fix cannot be "just exclude more": a 500 that really
+      // did start inside the window must still be counted.
+      const now = Date.now();
+      const res = await assertTelemetry(client([timedSpan('/checkout', now - 60_000, now - 30_000)]), {
+        filter: 'route:/checkout statusCode:500',
+        expect: { min: 1 },
+        withinMinutes: 5,
+      });
+      expect(res.pass).toBe(true);
+      expect(res.actual).toBe(1);
+    });
+
+    it('returns the most recently STARTED match as the sample, not the last ingested', async () => {
+      // Same-batch flush, so ingest ties and the sample is whichever the sidecar
+      // returned first. The sample is what the agent inspects to explain the failure.
+      const BATCH = 90_000;
+      const events = [
+        timedSpan('/older', 10_000, BATCH),
+        timedSpan('/newer', 10_500, BATCH),
+      ];
+      const res = await assertTelemetry(client(events), {
+        filter: 'statusCode:500',
+        expect: { min: 1 },
+      });
+      expect(res.sample?.data.attributes['http.route']).toBe('/newer');
+    });
+
+    it('falls back to the ingest timestamp when a span has no startTimeUnixNano', async () => {
+      // Preserves the #102 fallback rather than dropping the span from the window.
+      // (Passes in RED by design.)
+      const now = Date.now();
+      const noNano = timedSpan('/checkout', 0, now - 60_000);
+      noNano.data.startTimeUnixNano = undefined;
+
+      const res = await assertTelemetry(client([noNano]), {
+        filter: 'route:/checkout statusCode:500',
+        expect: { min: 1 },
+        withinMinutes: 5,
+      });
+      expect(res.pass).toBe(true);
+      expect(res.actual).toBe(1);
+    });
+  });
+});

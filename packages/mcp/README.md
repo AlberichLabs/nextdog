@@ -19,7 +19,26 @@ cost. Read-only: it never mutates sidecar state.
 | `list_recent_traces` | Recent request traces, newest first. Optional `route` (substring), `status` (`ERROR`/`OK` or an HTTP code like `500`), `service`, `withinMinutes`, `errorsOnly`, `limit`. |
 | `get_trace` | Full span tree for one `traceId` + the console logs correlated to it, in time order. |
 | `search_logs` | Search telemetry with the **same Datadog-style grammar the dashboard search bar uses** — `level:error`, `service:web`, `status:ERROR`, `route:/api`, `!` / `-` negation, `OR` groups, free text. Logs only by default; set `includeSpans: true` to also match spans. |
-| `get_errors` | Recent error spans (status `ERROR` or HTTP ≥ 500) with captured stack traces. Optional `service`, `withinMinutes`, `limit`. |
+| `get_errors` | Recent error spans (status `ERROR` or HTTP ≥ 500) with captured stack traces. Optional `service`, `withinMinutes`, `limit`. The returned `timestamp` is when the request **started**. |
+
+### Time semantics
+
+Every tool that orders results or takes a `withinMinutes` window resolves time as
+**when the thing happened**, not when the sidecar ingested it:
+
+- **Spans** use the OTel span start (`startTimeUnixNano`). The sidecar stamps spans
+  on arrival, and a whole export batch lands with one timestamp — so ingest time
+  can't tell apart two requests that flushed together, and it lags the real start
+  by the request's own duration plus up to one batch-processor delay.
+- **Logs** use their own emit timestamp, which is already the time they happened.
+
+So `withinMinutes: 5` on a mixed query means "spans that started in the last 5
+minutes, plus logs emitted in the last 5 minutes." A slow request that began 9
+minutes ago and logged 2 minutes ago is outside the window while its log is inside
+it — both readings are correct on the axis each event carries.
+
+Ordering ties (same millisecond) break on a stable, intrinsic key, so repeated calls
+return the same order.
 
 ### Filter grammar (`search_logs`)
 
