@@ -461,6 +461,13 @@ export interface SearchLogsArgs {
  * search_logs — query events with the same Datadog-style grammar the dashboard
  * search bar uses (`level:error`, `service:`, `status:`, `!`, `OR`, free text).
  * Defaults to logs only; set `includeSpans` to also match spans.
+ *
+ * Ordered by {@link byRecencyDesc}, i.e. on the "when it happened" axis (#110).
+ * Sorting the raw `timestamp` was correct only while the result set was logs
+ * (whose timestamp IS their emit time); with `includeSpans` the set is mixed, and
+ * a span's timestamp is its INGEST stamp, so raw sorting interleaves two clocks
+ * and floats a batch-flushed span above logs it actually preceded. That is
+ * precisely what someone reading a search result as a timeline is misled by.
  */
 export async function searchLogs(
   client: SidecarClient,
@@ -470,7 +477,7 @@ export async function searchLogs(
   const filter = args.filter ?? '';
   const matched = events
     .filter((e) => matchesQuery(e, filter))
-    .sort((a, b) => b.timestamp - a.timestamp)
+    .sort(byRecencyDesc)
     .slice(0, args.limit ?? DEFAULT_LIMIT);
   return { results: matched, count: matched.length };
 }
@@ -940,9 +947,7 @@ export interface DescribeTelemetryResult {
  * become a credential-leak side channel. Events are read through `loadEvents`, so
  * credential headers are already stripped before faceting (#60).
  */
-export async function describeTelemetry(
-  client: SidecarClient,
-): Promise<DescribeTelemetryResult> {
+export async function describeTelemetry(client: SidecarClient): Promise<DescribeTelemetryResult> {
   const [events, services] = await Promise.all([loadEvents(client), client.services()]);
   return { services, facets: deriveFacets(events) };
 }

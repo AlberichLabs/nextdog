@@ -511,6 +511,96 @@ describe('search_logs', () => {
   });
 });
 
+describe('search_logs includeSpans time axis (#110)', () => {
+  function nano(ms: number): string {
+    return `${BigInt(ms) * 1_000_000n}n`;
+  }
+
+  /** A span that STARTED at `startMs` but was INGESTED at `ingestMs` (batch flush). */
+  function batchedSpan(name: string, startMs: number, ingestMs: number): SidecarEvent {
+    return {
+      type: 'span',
+      timestamp: ingestMs,
+      data: {
+        traceId: 'trace-mixed',
+        spanId: `span-${name}`,
+        name,
+        kind: 'SERVER',
+        startTimeUnixNano: nano(startMs),
+        endTimeUnixNano: nano(ingestMs),
+        serviceName: 'web',
+        status: { code: 'OK' },
+        attributes: {},
+      },
+    };
+  }
+
+  function emittedLog(message: string, atMs: number): SidecarEvent {
+    return {
+      type: 'log',
+      timestamp: atMs,
+      data: { level: 'info', message, serviceName: 'web', attributes: {} },
+    };
+  }
+
+  it('orders a mixed log+span set by when things HAPPENED, not by ingest', async () => {
+    // The two axes are made to disagree, which is the only way to tell them apart:
+    // the request STARTED first (10s) but flushed last (90s), while the log was
+    // emitted in between (50s) and carries its own emit time.
+    //
+    // Read as a timeline, "newest first" must be log-then-span. Sorting the mixed
+    // set on raw `timestamp` puts the span first — it compares the span's INGEST
+    // stamp against the log's EMIT stamp, which are different clocks.
+    const span = batchedSpan('GET /api/slow', 10_000, 90_000);
+    const log = emittedLog('handled request', 50_000);
+
+    const { fetchImpl } = makeFetch([span, log]);
+    const { results } = await searchLogs(new SidecarClient({ fetchImpl }), {
+      includeSpans: true,
+    });
+
+    expect(results.map((r) => r.data.message ?? r.data.name)).toEqual([
+      'handled request',
+      'GET /api/slow',
+    ]);
+  });
+
+  it('breaks same-instant ties deterministically rather than echoing sidecar order', async () => {
+    // A whole export batch normally shares one instant, so without an intrinsic
+    // tiebreak the comparator returns 0 for every pair and the result is just
+    // whatever order the sidecar happened to return — two reads of the same data
+    // could disagree. Same events, two arrival orders, one answer.
+    const a = batchedSpan('alpha', 10_000, 90_000);
+    const b = batchedSpan('bravo', 10_000, 90_000);
+
+    const forward = await searchLogs(
+      new SidecarClient({ fetchImpl: makeFetch([a, b]).fetchImpl }),
+      {
+        includeSpans: true,
+      },
+    );
+    const reversed = await searchLogs(
+      new SidecarClient({ fetchImpl: makeFetch([b, a]).fetchImpl }),
+      { includeSpans: true },
+    );
+
+    expect(forward.results.map((r) => r.data.name)).toEqual(
+      reversed.results.map((r) => r.data.name),
+    );
+  });
+
+  it('still orders a logs-only search by emit time (the path that was already correct)', async () => {
+    // #110's scope correction: only the includeSpans path was wrong. Logs carry
+    // their own emit time, so the default path must be unchanged by the fix.
+    const older = emittedLog('older', 10_000);
+    const newer = emittedLog('newer', 50_000);
+
+    const { fetchImpl } = makeFetch([older, newer]);
+    const { results } = await searchLogs(new SidecarClient({ fetchImpl }), {});
+    expect(results.map((r) => r.data.message)).toEqual(['newer', 'older']);
+  });
+});
+
 describe('get_errors', () => {
   it('returns error spans with stack traces, newest first', async () => {
     const { errors } = await getErrors(client());
