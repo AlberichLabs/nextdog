@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SidecarClient } from '../client';
 import { getErrors, getTrace, listRecentTraces, searchLogs } from '../tools';
+import type { SidecarEvent } from '../types';
 import { makeFetch, TRACE_ERR, TRACE_OK } from './fixtures';
 
 function client() {
@@ -37,6 +38,105 @@ describe('list_recent_traces', () => {
   it('filters by status code string', async () => {
     const { traces } = await listRecentTraces(client(), { status: '500' });
     expect(traces.map((t) => t.traceId)).toEqual([TRACE_ERR]);
+  });
+});
+
+describe('list_recent_traces ordering (#101)', () => {
+  function nano(ms: number): string {
+    return `${BigInt(ms) * 1_000_000n}n`;
+  }
+
+  /**
+   * A root span that STARTED at `startMs` but was INGESTED by the sidecar at
+   * `ingestMs`. Two requests that flush in the same export batch share an ingest
+   * timestamp even though they happened seconds apart.
+   */
+  function rootSpan(traceId: string, startMs: number, ingestMs: number): SidecarEvent {
+    return {
+      type: 'span',
+      timestamp: ingestMs,
+      data: {
+        traceId,
+        spanId: `${traceId}-root`,
+        name: 'GET /api/scenarios/profile',
+        kind: 'SERVER',
+        startTimeUnixNano: nano(startMs),
+        endTimeUnixNano: nano(startMs + 10),
+        serviceName: 'web',
+        status: { code: 'OK' },
+        statusCode: 200,
+        attributes: { 'http.route': '/api/scenarios/profile', 'http.method': 'GET' },
+      },
+    };
+  }
+
+  function clientWith(events: SidecarEvent[]) {
+    return new SidecarClient({ fetchImpl: makeFetch(events).fetchImpl });
+  }
+
+  const BATCH = 50_000;
+
+  it('orders by span start, not sidecar ingest time, when traces tie on ingest', async () => {
+    // Both flushed in the same batch (identical ingest timestamp), so a sort on
+    // ingest time is a no-op and V8's stable sort leaves the OLDER request first.
+    const older = rootSpan('trace-older', 10_000, BATCH);
+    const newer = rootSpan('trace-newer', 15_000, BATCH);
+
+    const { traces } = await listRecentTraces(clientWith([older, newer]));
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-newer', 'trace-older']);
+  });
+
+  it('reports startTime as the span start, not the ingest timestamp', async () => {
+    const { traces } = await listRecentTraces(clientWith([rootSpan('trace-a', 15_000, BATCH)]));
+    expect(traces[0].startTime).toBe(15_000);
+  });
+
+  it('still orders correctly when ingest order contradicts span order', async () => {
+    // The older request was ingested LAST (e.g. a slow flush), so ingest order is
+    // the exact reverse of the truth.
+    const newer = rootSpan('trace-newer', 15_000, BATCH);
+    const older = rootSpan('trace-older', 10_000, BATCH + 5_000);
+
+    const { traces } = await listRecentTraces(clientWith([newer, older]));
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-newer', 'trace-older']);
+  });
+
+  it('breaks genuine span-start ties deterministically by traceId', async () => {
+    const a = rootSpan('trace-aaa', 12_000, BATCH);
+    const b = rootSpan('trace-bbb', 12_000, BATCH);
+
+    const forward = await listRecentTraces(clientWith([a, b]));
+    const reversed = await listRecentTraces(clientWith([b, a]));
+    expect(forward.traces.map((t) => t.traceId)).toEqual(['trace-aaa', 'trace-bbb']);
+    expect(reversed.traces.map((t) => t.traceId)).toEqual(forward.traces.map((t) => t.traceId));
+  });
+
+  it('falls back to the ingest timestamp when a span has no startTimeUnixNano', async () => {
+    const withNano = rootSpan('trace-nano', 10_000, BATCH);
+    const noNano = rootSpan('trace-no-nano', 0, BATCH + 5_000);
+    noNano.data.startTimeUnixNano = undefined;
+
+    const { traces } = await listRecentTraces(clientWith([withNano, noNano]));
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-no-nano', 'trace-nano']);
+    expect(traces[0].startTime).toBe(BATCH + 5_000);
+  });
+
+  it('picks the earliest-started span as root when no span is parentless', async () => {
+    // Both spans have a parent outside the captured set, so summarizeTrace falls
+    // back to "the earliest" — which must mean earliest START, not earliest ingest.
+    const late = rootSpan('trace-orphan', 15_000, BATCH);
+    late.data.spanId = 'late';
+    late.data.parentSpanId = 'upstream-not-captured';
+    late.data.name = 'late-span';
+    const early = rootSpan('trace-orphan', 10_000, BATCH);
+    early.data.spanId = 'early';
+    early.data.parentSpanId = 'upstream-not-captured';
+    early.data.name = 'early-span';
+
+    const { traces } = await listRecentTraces(clientWith([late, early]));
+    expect(traces).toHaveLength(1);
+    expect(traces[0].rootName).toBe('early-span');
+    expect(traces[0].startTime).toBe(10_000);
   });
 });
 

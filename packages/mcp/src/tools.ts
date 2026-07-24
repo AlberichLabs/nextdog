@@ -55,6 +55,27 @@ function isErrorSpan(event: SidecarEvent): boolean {
   return code !== undefined && code >= 500;
 }
 
+/**
+ * Epoch-ms start of a span, from the OTel `startTimeUnixNano` the exporter
+ * records — i.e. when the request actually happened.
+ *
+ * `event.timestamp` is when the SIDECAR ingested the span, which is a different
+ * clock: a whole export batch lands with one ingest timestamp, so requests
+ * seconds apart tie there (#101). We fall back to it only when the span carries
+ * no usable nano start, so ordering degrades to the old behavior rather than
+ * collapsing to 0.
+ */
+function spanStartMs(span: SpanEvent): number {
+  const raw = span.data.startTimeUnixNano;
+  if (!raw) return span.timestamp;
+  try {
+    const nanos = BigInt(String(raw).replace(/n$/, ''));
+    return nanos >= 0n ? Number(nanos / 1_000_000n) : span.timestamp;
+  } catch {
+    return span.timestamp;
+  }
+}
+
 /** A compact summary of a root request span, for list/overview tools. */
 export interface TraceSummary {
   traceId: string;
@@ -64,13 +85,17 @@ export interface TraceSummary {
   statusCode?: number;
   status?: string;
   isError: boolean;
+  /**
+   * Epoch ms when the root span STARTED (not when the sidecar ingested it).
+   * Falls back to the ingest timestamp for spans with no `startTimeUnixNano`.
+   */
   startTime?: number;
   spanCount: number;
 }
 
 function summarizeTrace(traceId: string, spans: SpanEvent[]): TraceSummary {
-  // Prefer the root (no parent) SERVER span; fall back to the earliest.
-  const sorted = [...spans].sort((a, b) => a.timestamp - b.timestamp);
+  // Prefer the root (no parent) SERVER span; fall back to the earliest-started.
+  const sorted = [...spans].sort((a, b) => spanStartMs(a) - spanStartMs(b));
   const root = sorted.find((s) => !s.data.parentSpanId) ?? sorted[0];
   return {
     traceId,
@@ -80,7 +105,7 @@ function summarizeTrace(traceId: string, spans: SpanEvent[]): TraceSummary {
     statusCode: root ? statusCode(root) : undefined,
     status: root?.data.status?.code,
     isError: spans.some(isErrorSpan),
-    startTime: root?.timestamp,
+    startTime: root ? spanStartMs(root) : undefined,
     spanCount: spans.length,
   };
 }
@@ -113,6 +138,10 @@ export interface ListRecentTracesArgs {
 /**
  * list_recent_traces — recent request traces, newest first, with optional
  * route/status/service/time filters. Returns one summary row per trace.
+ *
+ * "Newest" means the root span's START time, not when the sidecar ingested it:
+ * a whole export batch shares one ingest timestamp, so ingest order cannot tell
+ * apart two requests that flushed together (#101).
  */
 export async function listRecentTraces(
   client: SidecarClient,
@@ -142,7 +171,13 @@ export async function listRecentTraces(
     summaries = summaries.filter((t) => t.isError);
   }
 
-  summaries.sort((a, b) => (b.startTime ?? 0) - (a.startTime ?? 0));
+  // Newest request first, by SPAN START (#101). traceId breaks genuine ties so
+  // the order is stable no matter what order the sidecar returned events in.
+  summaries.sort((a, b) => {
+    const delta = (b.startTime ?? 0) - (a.startTime ?? 0);
+    if (delta !== 0) return delta;
+    return a.traceId < b.traceId ? -1 : a.traceId > b.traceId ? 1 : 0;
+  });
   return { traces: summaries.slice(0, args.limit ?? DEFAULT_LIMIT) };
 }
 
