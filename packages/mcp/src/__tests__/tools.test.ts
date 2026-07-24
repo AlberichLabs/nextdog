@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SidecarClient } from '../client';
-import { getErrors, getTrace, listRecentTraces, searchLogs } from '../tools';
-import type { SidecarEvent } from '../types';
+import { buildSpanTree, getErrors, getTrace, listRecentTraces, searchLogs } from '../tools';
+import type { SidecarEvent, SpanEvent } from '../types';
 import { makeFetch, TRACE_ERR, TRACE_OK } from './fixtures';
 
 function client() {
@@ -137,6 +137,210 @@ describe('list_recent_traces ordering (#101)', () => {
     expect(traces).toHaveLength(1);
     expect(traces[0].rootName).toBe('early-span');
     expect(traces[0].startTime).toBe(10_000);
+  });
+});
+
+describe('list_recent_traces withinMinutes axis (#104)', () => {
+  function nano(ms: number): string {
+    return `${BigInt(ms) * 1_000_000n}n`;
+  }
+
+  /** A root span for `traceId` that STARTED at `startMs` and was INGESTED at `ingestMs`. */
+  function rootSpan(traceId: string, startMs: number, ingestMs: number): SidecarEvent {
+    return {
+      type: 'span',
+      timestamp: ingestMs,
+      data: {
+        traceId,
+        spanId: `${traceId}-root`,
+        name: 'GET /api/scenarios/profile',
+        kind: 'SERVER',
+        startTimeUnixNano: nano(startMs),
+        endTimeUnixNano: nano(ingestMs),
+        serviceName: 'web',
+        status: { code: 'OK' },
+        statusCode: 200,
+        attributes: { 'http.route': '/api/scenarios/profile', 'http.method': 'GET' },
+      },
+    };
+  }
+
+  it('excludes a trace that STARTED before the window but was ingested inside it', async () => {
+    // The exact false positive the ingest-axis filter lets through: a slow request
+    // that began 9 minutes ago and only ended (and therefore flushed) 1 minute ago.
+    // `withinMinutes: 5` promises "traces started within the last 5 minutes", so
+    // this one must NOT appear — its start is outside the window.
+    const now = Date.now();
+    const slowOldRequest = rootSpan('trace-slow-old', now - 9 * 60_000, now - 60_000);
+    const freshRequest = rootSpan('trace-fresh', now - 60_000, now - 30_000);
+
+    const { fetchImpl } = makeFetch([slowOldRequest, freshRequest]);
+    const { traces } = await listRecentTraces(new SidecarClient({ fetchImpl }), {
+      withinMinutes: 5,
+    });
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-fresh']);
+  });
+
+  it('keeps a trace whose span start is inside the window', async () => {
+    const now = Date.now();
+    const inWindow = rootSpan('trace-in', now - 2 * 60_000, now - 60_000);
+
+    const { fetchImpl } = makeFetch([inWindow]);
+    const { traces } = await listRecentTraces(new SidecarClient({ fetchImpl }), {
+      withinMinutes: 5,
+    });
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-in']);
+  });
+
+  it('does NOT widen the sidecar query — ingest >= span start, so no margin is needed', async () => {
+    // The #104 decision, pinned as a test. A span is always ingested at or after it
+    // started, so an ingest-axis `since` already returns a SUPERSET of the traces a
+    // span-start window wants: filtering the superset client-side is exact and costs
+    // zero extra bytes. If someone later adds an over-fetch margin "to be safe", this
+    // fails and they have to justify the bandwidth.
+    const now = Date.now();
+    const { fetchImpl, calls } = makeFetch([rootSpan('t', now - 60_000, now - 30_000)]);
+    await listRecentTraces(new SidecarClient({ fetchImpl }), { withinMinutes: 5 });
+
+    const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
+    if (!sent) throw new Error('expected an /api/events call');
+    const since = Number(sent.searchParams.get('since'));
+    // Exactly the requested window, not the window plus a flush-interval margin.
+    expect(now - since).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(now - since).toBeLessThan(5 * 60_000 + 1_000);
+  });
+
+  it('falls back to the ingest timestamp when a span has no startTimeUnixNano', async () => {
+    // Preserves the #102 fallback: with no nano start there is nothing better than
+    // ingest time, so the window degrades to the old behavior rather than dropping
+    // the trace. (Passes before the fix too — that is the point.)
+    const now = Date.now();
+    const noNano = rootSpan('trace-no-nano', 0, now - 60_000);
+    noNano.data.startTimeUnixNano = undefined;
+
+    const { fetchImpl } = makeFetch([noNano]);
+    const { traces } = await listRecentTraces(new SidecarClient({ fetchImpl }), {
+      withinMinutes: 5,
+    });
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-no-nano']);
+  });
+
+  it('leaves results untouched when withinMinutes is omitted', async () => {
+    const ancient = rootSpan('trace-ancient', 10_000, 20_000);
+    const { fetchImpl } = makeFetch([ancient]);
+    const { traces } = await listRecentTraces(new SidecarClient({ fetchImpl }));
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-ancient']);
+  });
+});
+
+describe('buildSpanTree sibling ordering (#103)', () => {
+  function nano(ms: number): string {
+    return `${BigInt(ms) * 1_000_000n}n`;
+  }
+
+  /**
+   * A span that STARTED at `startMs` but was INGESTED at `ingestMs`. Every span of
+   * one trace normally flushes in a single export batch, so they all share one
+   * ingest timestamp — which is why sibling order currently tie-breaks on nothing.
+   */
+  function span(
+    spanId: string,
+    parentSpanId: string | undefined,
+    startMs: number,
+    ingestMs: number,
+  ): SpanEvent {
+    return {
+      type: 'span',
+      timestamp: ingestMs,
+      data: {
+        traceId: 'trace-1',
+        spanId,
+        parentSpanId,
+        name: spanId,
+        kind: parentSpanId ? 'CLIENT' : 'SERVER',
+        startTimeUnixNano: nano(startMs),
+        endTimeUnixNano: nano(startMs + 5),
+        serviceName: 'web',
+        attributes: {},
+      },
+    };
+  }
+
+  const BATCH = 90_000;
+  const names = (nodes: { name?: string }[]) => nodes.map((n) => n.name);
+
+  it('orders same-batch siblings by span start, not by array order', async () => {
+    // All three flushed together, so every span carries the SAME ingest timestamp.
+    // Sorting on ingest is a no-op and stable sort leaves the input order — which
+    // here is the exact reverse of the truth.
+    const root = span('root', undefined, 10_000, BATCH);
+    const third = span('third', 'root', 10_300, BATCH);
+    const first = span('first', 'root', 10_100, BATCH);
+    const second = span('second', 'root', 10_200, BATCH);
+
+    const tree = buildSpanTree([root, third, first, second]);
+    expect(names(tree[0].children)).toEqual(['first', 'second', 'third']);
+  });
+
+  it('reports a node startTime as the span start, not the ingest timestamp', async () => {
+    const root = span('root', undefined, 10_000, BATCH);
+    const child = span('child', 'root', 10_100, BATCH);
+
+    const tree = buildSpanTree([root, child]);
+    expect(tree[0].startTime).toBe(10_000);
+    expect(tree[0].children[0].startTime).toBe(10_100);
+  });
+
+  it('keeps genuinely simultaneous siblings STABLE across repeated calls', async () => {
+    // Two siblings that really did start at the same instant (concurrent fan-out).
+    // Sibling order is how a reader infers sequential-vs-concurrent execution, so it
+    // must not shuffle between calls just because the sidecar returned the events in
+    // a different order.
+    const root = span('root', undefined, 10_000, BATCH);
+    const a = span('alpha', 'root', 10_100, BATCH);
+    const b = span('beta', 'root', 10_100, BATCH);
+
+    const forward = buildSpanTree([root, a, b]);
+    const reversed = buildSpanTree([root, b, a]);
+    expect(names(forward[0].children)).toEqual(['alpha', 'beta']);
+    expect(names(reversed[0].children)).toEqual(names(forward[0].children));
+
+    // And repeated calls on the same input never drift.
+    const again = buildSpanTree([root, a, b]);
+    expect(names(again[0].children)).toEqual(names(forward[0].children));
+  });
+
+  it('orders ROOTS by span start too, with the same deterministic tiebreak', async () => {
+    // Spans whose parent was not captured are all treated as roots.
+    const later = span('later', 'upstream-not-captured', 10_400, BATCH);
+    const earlier = span('earlier', 'upstream-not-captured', 10_200, BATCH);
+    const tied = span('aaa-tied', 'upstream-not-captured', 10_200, BATCH);
+
+    const tree = buildSpanTree([later, earlier, tied]);
+    expect(names(tree)).toEqual(['aaa-tied', 'earlier', 'later']);
+  });
+
+  it('orders nested grandchildren too, not just the top level', async () => {
+    const root = span('root', undefined, 10_000, BATCH);
+    const mid = span('mid', 'root', 10_100, BATCH);
+    const lateGrandchild = span('grand-late', 'mid', 10_300, BATCH);
+    const earlyGrandchild = span('grand-early', 'mid', 10_150, BATCH);
+
+    const tree = buildSpanTree([root, mid, lateGrandchild, earlyGrandchild]);
+    expect(names(tree[0].children[0].children)).toEqual(['grand-early', 'grand-late']);
+  });
+
+  it('falls back to the ingest timestamp for a span with no startTimeUnixNano', async () => {
+    // Same #102 fallback contract: no nano start → degrade to ingest time rather
+    // than collapsing to 0 and jumping to the front. (Passes before the fix too.)
+    const root = span('root', undefined, 10_000, BATCH);
+    const withNano = span('has-nano', 'root', 10_100, BATCH);
+    const noNano = span('no-nano', 'root', 0, BATCH + 5_000);
+    noNano.data.startTimeUnixNano = undefined;
+
+    const tree = buildSpanTree([root, noNano, withNano]);
+    expect(names(tree[0].children)).toEqual(['has-nano', 'no-nano']);
+    expect(tree[0].children[1].startTime).toBe(BATCH + 5_000);
   });
 });
 
