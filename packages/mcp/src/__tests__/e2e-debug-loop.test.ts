@@ -352,9 +352,10 @@ describe.skipIf(!E2E)('MCP debug loop — real sidecar + example-next + stdio MC
     // Read the captured response body of ONE freshly-driven profile request via run
     // scoping (begin_run -> stamped replay_request -> get_run), so the assertion is
     // pinned to the EXACT request we drove rather than "whatever list_recent_traces
-    // calls newest". (Trace summaries are ordered by sidecar INGEST time, so the
-    // buggy and fixed drives here — which flush in the same batch — can tie; run
-    // scoping sidesteps that ambiguity and is the same correlation the checkout
+    // calls newest". (Trace summaries are now ordered by span START time (#101),
+    // but the buggy and fixed drives here are still two hits on the SAME route
+    // seconds apart; run scoping pins the assertion to the request we drove
+    // instead of trusting recency, and is the same correlation the checkout
     // GREEN check above relies on.)
     const drivenProfileEmailPresent = async (): Promise<boolean> => {
       const run = await tool<{ label: string; header: Record<string, string> }>('begin_run', {});
