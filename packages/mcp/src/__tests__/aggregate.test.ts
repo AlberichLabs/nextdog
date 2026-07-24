@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SidecarClient, SidecarUnavailableError } from '../client';
 import { aggregate, assertTelemetry } from '../tools';
 import type { SidecarEvent } from '../types';
-import { makeFetch } from './fixtures';
+import { makeFetch, withPinnedClock } from './fixtures';
 
 function span(over: Partial<SidecarEvent['data']> & { timestamp?: number } = {}): SidecarEvent {
   const { timestamp = 1000, ...data } = over;
@@ -227,15 +227,16 @@ describe('aggregate + assert withinMinutes axis (#108)', () => {
     });
 
     it('does NOT widen the sidecar query — ingest >= span start, so no margin is needed', async () => {
-      const now = Date.now();
-      const { fetchImpl, calls } = makeFetch([timedSpan('/r', now - 60_000, now - 30_000)]);
-      await aggregate(new SidecarClient({ fetchImpl }), { groupBy: 'route', withinMinutes: 5 });
+      await withPinnedClock(async (now) => {
+        const { fetchImpl, calls } = makeFetch([timedSpan('/r', now - 60_000, now - 30_000)]);
+        await aggregate(new SidecarClient({ fetchImpl }), { groupBy: 'route', withinMinutes: 5 });
 
-      const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
-      if (!sent) throw new Error('expected an /api/events call');
-      const since = Number(sent.searchParams.get('since'));
-      expect(now - since).toBeGreaterThanOrEqual(5 * 60_000);
-      expect(now - since).toBeLessThan(5 * 60_000 + 1_000);
+        const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
+        if (!sent) throw new Error('expected an /api/events call');
+        const since = Number(sent.searchParams.get('since'));
+        // Exact, not tolerant — the clock is pinned. See `withPinnedClock`.
+        expect(now - since).toBe(5 * 60_000);
+      });
     });
 
     it('a span straddling the window boundary is out while its log inside it is in', async () => {
