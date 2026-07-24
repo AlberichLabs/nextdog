@@ -76,6 +76,79 @@ function spanStartMs(span: SpanEvent): number {
   }
 }
 
+/**
+ * Epoch ms of WHEN THE THING HAPPENED, resolved per event type — the single time
+ * axis every user-facing tool orders and windows on (#106, #107, #108).
+ *
+ * The two event types reach us on different clocks, and only one of them is wrong:
+ *
+ * - **spans** are stamped `Date.now()` at INGEST (`core/src/server.ts:351`), so a
+ *   whole export batch shares one value and it lags the real start by the span's
+ *   own duration plus up to one BatchSpanProcessor delay (OTel default 5s). We use
+ *   {@link spanStartMs} instead, falling back to ingest only when there is no
+ *   usable `startTimeUnixNano`.
+ * - **logs** are ingested with the emit timestamp the client sent
+ *   (`core/src/server.ts:371` passes a well-formed log event through untouched), so
+ *   `event.timestamp` already IS when the log happened. Nothing to correct.
+ *
+ * This is the contract Christopher chose for #108 — option (a), one parameter with
+ * two backing fields by event type — applied uniformly rather than per tool.
+ */
+function eventTimeMs(event: SidecarEvent): number {
+  return isSpan(event) ? spanStartMs(event) : event.timestamp;
+}
+
+/**
+ * A stable identity for tie-breaking events that genuinely happened in the same
+ * millisecond. Intrinsic to the event, so it does not depend on the order the
+ * sidecar returned things in.
+ */
+function tieKey(event: SidecarEvent): string {
+  return `${event.data.spanId ?? ''}|${event.data.traceId ?? ''}|${event.type}`;
+}
+
+/**
+ * Newest-first by {@link eventTimeMs}, with a deterministic tiebreak.
+ *
+ * The tiebreak is the point, not a detail: a run's events (and a trace's spans)
+ * normally flush in ONE batch, so without it the comparator returns 0 for every
+ * pair and a stable sort just echoes whatever order the sidecar happened to
+ * return — ordering that silently changes between two reads of the same data.
+ */
+function byRecencyDesc(a: SidecarEvent, b: SidecarEvent): number {
+  const delta = eventTimeMs(b) - eventTimeMs(a);
+  if (delta !== 0) return delta;
+  const [x, y] = [tieKey(a), tieKey(b)];
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** Map a `withinMinutes` window to the exclusive `since` epoch-ms cursor we send the sidecar. */
+function sinceFromWithinMinutes(withinMinutes?: number): number | undefined {
+  return withinMinutes !== undefined ? Date.now() - withinMinutes * 60_000 : undefined;
+}
+
+/**
+ * Re-apply a `withinMinutes` window on the "when it happened" axis (#106, #108).
+ *
+ * The sidecar's `?since=` can only filter on INGEST time, so the window is applied
+ * in two steps — and the second step costs nothing extra, because a span is always
+ * ingested at or after it started:
+ *
+ *     spanStart > T  =>  ingest >= spanStart > T
+ *
+ * So the ingest-axis `since` already returns a strict SUPERSET of what a
+ * happened-at window wants: it can over-include but can never drop a match.
+ * We send the same `since` we always did — NO over-fetch margin, which would buy
+ * nothing — and drop the over-included events here. Logs are unaffected (their
+ * timestamp already is the emit time), so this only ever tightens spans.
+ *
+ * Mirrors the sidecar's EXCLUSIVE `since` so both steps mean the same thing.
+ */
+function withinWindow(events: SidecarEvent[], since: number | undefined): SidecarEvent[] {
+  if (since === undefined) return events;
+  return events.filter((e) => eventTimeMs(e) > since);
+}
+
 /** A compact summary of a root request span, for list/overview tools. */
 export interface TraceSummary {
   traceId: string;
@@ -355,6 +428,12 @@ export interface ErrorSpanSummary {
    * when the instrumentation captured it. Additive; omitted when absent.
    */
   source?: { file?: string; line?: number; column?: number; function?: string };
+  /**
+   * Epoch ms when the failing request STARTED — not when the sidecar ingested the
+   * span (#106). Falls back to the ingest timestamp for spans with no
+   * `startTimeUnixNano`. Same axis as `TraceSummary.startTime` and
+   * `SpanTreeNode.startTime`, so values from the three tools are comparable.
+   */
   timestamp: number;
 }
 
@@ -385,18 +464,39 @@ function codeSource(span: SpanEvent): ErrorSpanSummary['source'] | undefined {
 /**
  * get_errors — recent error spans (status ERROR or HTTP >= 500) with their
  * captured stack traces, newest first.
+ *
+ * This is the tool an agent reaches for FIRST when something breaks, so all three
+ * of its time-dependent behaviors run on the span-START axis (#106), not sidecar
+ * ingest time:
+ *
+ * 1. `withinMinutes` is a span-start window (see {@link withinWindow}).
+ * 2. "Newest first" is most-recently-STARTED first, with a deterministic tiebreak
+ *    ({@link byRecencyDesc}) — errors from one flush share an ingest timestamp, so
+ *    an ingest sort tie-breaks on nothing and can send the agent to the wrong
+ *    failure on a rerun.
+ * 3. The returned `timestamp` reports when the request started.
+ *
+ * (3) is a visible OUTPUT-CONTRACT change and is deliberate: an agent reads that
+ * value and correlates the failure against logs, traces and its own clock, and the
+ * ingest stamp answers a question nobody asked ("when did the exporter flush?").
+ * It also aligns this tool with `TraceSummary.startTime` (#101) and
+ * `SpanTreeNode.startTime` (#103), so one clock runs through the whole surface.
+ * We do NOT additionally surface the ingest stamp: nothing consumes it, the MCP's
+ * output is an agent's context window, and a second time field on every error is
+ * an invitation to reason on the wrong one. Cross-tool use stays safe — this value
+ * is <= the old one, so feeding it to `events_since` as a cursor over-fetches
+ * (returns a superset) rather than skipping events.
  */
 export async function getErrors(
   client: SidecarClient,
   args: { service?: string; withinMinutes?: number; limit?: number } = {},
 ): Promise<{ errors: ErrorSpanSummary[] }> {
-  const since =
-    args.withinMinutes !== undefined ? Date.now() - args.withinMinutes * 60_000 : undefined;
+  const since = sinceFromWithinMinutes(args.withinMinutes);
   const events = await loadEvents(client, { type: 'span', service: args.service, since });
-  const errors = events
+  const errors = withinWindow(events, since)
     .filter(isSpan)
     .filter(isErrorSpan)
-    .sort((a, b) => b.timestamp - a.timestamp)
+    .sort(byRecencyDesc)
     .slice(0, args.limit ?? DEFAULT_LIMIT)
     .map((s): ErrorSpanSummary => {
       const stack = stackTrace(s);
@@ -414,15 +514,10 @@ export async function getErrors(
         stack,
         ...(frames ? { frames } : {}),
         ...(source ? { source } : {}),
-        timestamp: s.timestamp,
+        timestamp: spanStartMs(s),
       };
     });
   return { errors };
-}
-
-/** Map a `withinMinutes` window to a `since` epoch-ms cursor (mirror of tools.ts:119). */
-function sinceFromWithinMinutes(withinMinutes?: number): number | undefined {
-  return withinMinutes !== undefined ? Date.now() - withinMinutes * 60_000 : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -653,13 +748,18 @@ export interface AggregateResult {
 /**
  * aggregate — counts matching events grouped by a span/log field. Pure reduction
  * over `loadEvents` (redaction inherited, #60). Groups are returned largest-first.
+ *
+ * `withinMinutes` is a WHEN-IT-HAPPENED window (#108): span start for spans, emit
+ * time for logs. See {@link eventTimeMs} for why those are the same axis, and
+ * {@link withinWindow} for why re-filtering the sidecar's ingest-axis superset is
+ * exact and free.
  */
 export async function aggregate(
   client: SidecarClient,
   args: AggregateArgs,
 ): Promise<AggregateResult> {
   const since = sinceFromWithinMinutes(args.withinMinutes);
-  const events = await loadEvents(client, { since });
+  const events = withinWindow(await loadEvents(client, { since }), since);
   const matched = events.filter((e) => matchesQuery(e, args.filter ?? ''));
 
   const counts = new Map<string, number>();
@@ -725,16 +825,23 @@ function evaluateExpect(actual: number, expect: AssertExpect): boolean {
  *
  * Named `assertTelemetry` to avoid shadowing Node's `assert`; registered as the
  * `assert` MCP tool.
+ *
+ * `withinMinutes` is a WHEN-IT-HAPPENED window (#108) — span start for spans, emit
+ * time for logs ({@link eventTimeMs}). This tool is the one where the axis is
+ * load-bearing rather than cosmetic: it is what an agent calls to decide whether a
+ * fix WORKED, so a window on the wrong axis does not raise an error, it silently
+ * flips a pass into a fail or a fail into a pass. The classic case: a pre-fix
+ * request that started 9 minutes ago but only flushed 1 minute ago sits inside an
+ * ingest window and outside the real one, and reports a working fix as broken.
+ * `sample` is likewise the most recently STARTED match, not the last ingested.
  */
 export async function assertTelemetry(
   client: SidecarClient,
   args: AssertArgs,
 ): Promise<AssertResult> {
   const since = sinceFromWithinMinutes(args.withinMinutes);
-  const events = await loadEvents(client, { since });
-  const matched = events
-    .filter((e) => matchesQuery(e, args.filter))
-    .sort((a, b) => b.timestamp - a.timestamp);
+  const events = withinWindow(await loadEvents(client, { since }), since);
+  const matched = events.filter((e) => matchesQuery(e, args.filter)).sort(byRecencyDesc);
 
   const actual = matched.length;
   return {
@@ -851,10 +958,24 @@ function eventInRun(event: SidecarEvent, label: string): boolean {
  * get_run — return only the events belonging to a labeled run, newest first.
  * Reads through `loadEvents` (redaction inherited, #60) and filters by the run
  * attribute; an unknown/never-stamped label yields an empty run rather than an error.
+ *
+ * "Newest first" is on the WHEN-IT-HAPPENED axis (#107), which matters more here
+ * than anywhere else in the family: a single run's spans almost always flush in one
+ * export batch, so they share one ingest timestamp, an ingest sort tie-breaks on
+ * NOTHING, and the order degrades to however the sidecar happened to return them —
+ * arbitrary, and free to differ between two reads of the same run. Run scoping
+ * exists precisely to be reliable when recency ordering is not, so that is the one
+ * thing it cannot be.
+ *
+ * A run is MIXED: it can contain logs as well as spans. Logs are not part of this
+ * defect family (their timestamp is already the emit time), so {@link eventTimeMs}
+ * resolves each type on its own field and both land on one comparable axis instead
+ * of assuming every event has a `startTimeUnixNano`. {@link byRecencyDesc} then
+ * breaks genuine same-millisecond ties on an intrinsic key, so repeated calls agree.
  */
 export async function getRun(client: SidecarClient, args: GetRunArgs): Promise<GetRunResult> {
   const events = (await loadEvents(client))
     .filter((e) => eventInRun(e, args.label))
-    .sort((a, b) => b.timestamp - a.timestamp);
+    .sort(byRecencyDesc);
   return { label: args.label, events, count: events.length };
 }
