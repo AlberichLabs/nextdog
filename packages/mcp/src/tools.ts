@@ -128,7 +128,23 @@ function sinceFromWithinMinutes(withinMinutes?: number): number | undefined {
 }
 
 /**
- * Re-apply a `withinMinutes` window on the "when it happened" axis (#106, #108).
+ * THE `withinMinutes` window test — the single definition of what the window means,
+ * used by every tool either directly or through {@link withinWindow}.
+ *
+ * EXCLUSIVE, mirroring the sidecar's own `?since=` so the client-side re-filter and
+ * the server-side one agree on the boundary. `since === undefined` means "no window",
+ * so everything is in.
+ *
+ * Takes a bare epoch-ms rather than an event because the two callers apply the window
+ * at different granularities — see {@link withinWindow}.
+ */
+function isWithinWindow(timeMs: number, since: number | undefined): boolean {
+  return since === undefined || timeMs > since;
+}
+
+/**
+ * Re-apply a `withinMinutes` window on the "when it happened" axis, PER EVENT
+ * (#106, #108).
  *
  * The sidecar's `?since=` can only filter on INGEST time, so the window is applied
  * in two steps — and the second step costs nothing extra, because a span is always
@@ -142,11 +158,18 @@ function sinceFromWithinMinutes(withinMinutes?: number): number | undefined {
  * nothing — and drop the over-included events here. Logs are unaffected (their
  * timestamp already is the emit time), so this only ever tightens spans.
  *
- * Mirrors the sidecar's EXCLUSIVE `since` so both steps mean the same thing.
+ * NOT usable by `list_recent_traces`, which windows whole TRACES on their root
+ * span's start (#104). Filtering a trace's events individually is a different and
+ * wrong operation: it would drop a root that started outside the window while
+ * KEEPING its in-window children, and those orphans then re-group into a phantom
+ * trace whose "root" is a child span — resurrecting the very over-inclusion #104
+ * removed, with a wrong `spanCount` and a wrong `rootName` on top. The two callers
+ * share the boundary rule via {@link isWithinWindow}, which is the only part that
+ * is genuinely common.
  */
 function withinWindow(events: SidecarEvent[], since: number | undefined): SidecarEvent[] {
   if (since === undefined) return events;
-  return events.filter((e) => eventTimeMs(e) > since);
+  return events.filter((e) => isWithinWindow(eventTimeMs(e), since));
 }
 
 /** A compact summary of a root request span, for list/overview tools. */
@@ -236,8 +259,7 @@ export async function listRecentTraces(
   client: SidecarClient,
   args: ListRecentTracesArgs = {},
 ): Promise<{ traces: TraceSummary[] }> {
-  const since =
-    args.withinMinutes !== undefined ? Date.now() - args.withinMinutes * 60_000 : undefined;
+  const since = sinceFromWithinMinutes(args.withinMinutes);
 
   const events = await loadEvents(client, { type: 'span', service: args.service, since });
   const spans = events.filter(isSpan);
@@ -245,13 +267,16 @@ export async function listRecentTraces(
 
   let summaries = [...byTrace.entries()].map(([id, s]) => summarizeTrace(id, s));
 
-  if (since !== undefined) {
-    // Re-apply the window on the span-start axis (#104). Mirrors the sidecar's
-    // exclusive `since` so both steps mean the same thing. A summary with no
-    // startTime at all is kept: we have no basis to exclude it, and the sidecar
-    // already vouched for it on the ingest axis.
-    summaries = summaries.filter((t) => t.startTime === undefined || t.startTime > since);
-  }
+  // Re-apply the window on the span-start axis (#104), per TRACE — the unit this
+  // tool returns — using the trace's root-span start. The boundary rule is shared
+  // with every other tool via `isWithinWindow`; the per-event `withinWindow` is
+  // deliberately NOT used here (see its note: filtering a trace's spans
+  // individually orphans in-window children of an out-of-window root). A summary
+  // with no startTime at all is kept: we have no basis to exclude it, and the
+  // sidecar already vouched for it on the ingest axis.
+  summaries = summaries.filter(
+    (t) => t.startTime === undefined || isWithinWindow(t.startTime, since),
+  );
 
   if (args.route) {
     const needle = args.route.toLowerCase();
@@ -436,6 +461,13 @@ export interface SearchLogsArgs {
  * search_logs — query events with the same Datadog-style grammar the dashboard
  * search bar uses (`level:error`, `service:`, `status:`, `!`, `OR`, free text).
  * Defaults to logs only; set `includeSpans` to also match spans.
+ *
+ * Ordered by {@link byRecencyDesc}, i.e. on the "when it happened" axis (#110).
+ * Sorting the raw `timestamp` was correct only while the result set was logs
+ * (whose timestamp IS their emit time); with `includeSpans` the set is mixed, and
+ * a span's timestamp is its INGEST stamp, so raw sorting interleaves two clocks
+ * and floats a batch-flushed span above logs it actually preceded. That is
+ * precisely what someone reading a search result as a timeline is misled by.
  */
 export async function searchLogs(
   client: SidecarClient,
@@ -445,7 +477,7 @@ export async function searchLogs(
   const filter = args.filter ?? '';
   const matched = events
     .filter((e) => matchesQuery(e, filter))
-    .sort((a, b) => b.timestamp - a.timestamp)
+    .sort(byRecencyDesc)
     .slice(0, args.limit ?? DEFAULT_LIMIT);
   return { results: matched, count: matched.length };
 }
@@ -915,9 +947,7 @@ export interface DescribeTelemetryResult {
  * become a credential-leak side channel. Events are read through `loadEvents`, so
  * credential headers are already stripped before faceting (#60).
  */
-export async function describeTelemetry(
-  client: SidecarClient,
-): Promise<DescribeTelemetryResult> {
+export async function describeTelemetry(client: SidecarClient): Promise<DescribeTelemetryResult> {
   const [events, services] = await Promise.all([loadEvents(client), client.services()]);
   return { services, facets: deriveFacets(events) };
 }

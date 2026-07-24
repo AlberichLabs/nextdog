@@ -1,3 +1,4 @@
+import { vi } from 'vitest';
 import type { SidecarEvent } from '../types';
 
 /**
@@ -148,6 +149,35 @@ export function makeFetch(events: SidecarEvent[] = ALL_EVENTS): {
     return jsonResponse({ error: 'not found' }, 404);
   }) as unknown as typeof fetch;
   return { fetchImpl, calls };
+}
+
+/** An arbitrary but FIXED "now", so pinned-clock tests do not depend on the wall clock at all. */
+export const PINNED_NOW = Date.UTC(2026, 6, 24, 12, 0, 0);
+
+/**
+ * Run `fn` with the system clock pinned to {@link PINNED_NOW}, so the tool's
+ * internal `Date.now()` and the test's own `now` are the SAME instant.
+ *
+ * Needed by any assertion that compares a tool-computed time window against a
+ * separately sampled `Date.now()`. Those are races, and races rigged to lose: the
+ * tool samples at or after the test does, so a window of W comes back as
+ * `W - elapsed`, which drops below W the moment one millisecond passes. On a loaded
+ * runner that is a coin flip.
+ *
+ * Widening the tolerance is NOT the fix. The only thing these assertions exist to
+ * check is "no over-fetch margin" versus "a small over-fetch margin", and any
+ * tolerance loose enough to absorb CI scheduling jitter is also loose enough to hide
+ * exactly the margin under test. Pinning the clock removes the second sample
+ * instead, which lets the assertion be exact and makes it impossible to drift.
+ */
+export async function withPinnedClock<T>(fn: (now: number) => Promise<T>): Promise<T> {
+  vi.useFakeTimers();
+  vi.setSystemTime(PINNED_NOW);
+  try {
+    return await fn(PINNED_NOW);
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 function jsonResponse(body: unknown, status = 200): Response {

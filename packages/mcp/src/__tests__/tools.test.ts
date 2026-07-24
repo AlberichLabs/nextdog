@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { SidecarClient } from '../client';
 import { buildSpanTree, getErrors, getTrace, listRecentTraces, searchLogs } from '../tools';
 import type { SidecarEvent, SpanEvent } from '../types';
-import { makeFetch, TRACE_ERR, TRACE_OK } from './fixtures';
+import { makeFetch, TRACE_ERR, TRACE_OK, withPinnedClock } from './fixtures';
 
 function client() {
   return new SidecarClient({ fetchImpl: makeFetch().fetchImpl });
@@ -181,6 +181,53 @@ describe('list_recent_traces withinMinutes axis (#104)', () => {
     expect(traces.map((t) => t.traceId)).toEqual(['trace-fresh']);
   });
 
+  /** A CHILD span of `traceId`'s root, started at `startMs` and ingested at `ingestMs`. */
+  function childSpan(traceId: string, startMs: number, ingestMs: number): SidecarEvent {
+    const s = rootSpan(traceId, startMs, ingestMs) as SpanEvent;
+    s.data.spanId = `${traceId}-child`;
+    s.data.parentSpanId = `${traceId}-root`;
+    s.data.name = 'db.query';
+    s.data.kind = 'CLIENT';
+    return s;
+  }
+
+  it('drops the WHOLE trace when the root started outside the window, children included', async () => {
+    // Guards the granularity of the window: it applies per TRACE (on the root span's
+    // start), not per span. A 9-minute request with a DB call 4 minutes ago is one
+    // out-of-window trace, so `withinMinutes: 5` must return nothing.
+    //
+    // This is what stops anyone "simplifying" the filter into the per-event
+    // withinWindow() the other tools use. That would keep the in-window child, whose
+    // parent is now absent, so it would be promoted to a root of its own — reporting
+    // a phantom trace that looks 4 minutes old with spanCount 1 and rootName
+    // 'db.query'. Exactly the over-inclusion #104 exists to remove.
+    const now = Date.now();
+    const root = rootSpan('trace-slow', now - 9 * 60_000, now - 60_000);
+    const child = childSpan('trace-slow', now - 4 * 60_000, now - 60_000);
+
+    const { fetchImpl } = makeFetch([root, child]);
+    const { traces } = await listRecentTraces(new SidecarClient({ fetchImpl }), {
+      withinMinutes: 5,
+    });
+    expect(traces).toEqual([]);
+  });
+
+  it('keeps a trace whose root is in the window together with all of its spans', async () => {
+    // The mirror of the above: windowing per trace must not shrink an in-window
+    // trace's span list either, so spanCount stays truthful.
+    const now = Date.now();
+    const root = rootSpan('trace-fast', now - 2 * 60_000, now - 60_000);
+    const child = childSpan('trace-fast', now - 90_000, now - 60_000);
+
+    const { fetchImpl } = makeFetch([root, child]);
+    const { traces } = await listRecentTraces(new SidecarClient({ fetchImpl }), {
+      withinMinutes: 5,
+    });
+    expect(traces.map((t) => t.traceId)).toEqual(['trace-fast']);
+    expect(traces[0].spanCount).toBe(2);
+    expect(traces[0].rootName).toBe('GET /api/scenarios/profile');
+  });
+
   it('keeps a trace whose span start is inside the window', async () => {
     const now = Date.now();
     const inWindow = rootSpan('trace-in', now - 2 * 60_000, now - 60_000);
@@ -198,16 +245,18 @@ describe('list_recent_traces withinMinutes axis (#104)', () => {
     // span-start window wants: filtering the superset client-side is exact and costs
     // zero extra bytes. If someone later adds an over-fetch margin "to be safe", this
     // fails and they have to justify the bandwidth.
-    const now = Date.now();
-    const { fetchImpl, calls } = makeFetch([rootSpan('t', now - 60_000, now - 30_000)]);
-    await listRecentTraces(new SidecarClient({ fetchImpl }), { withinMinutes: 5 });
+    await withPinnedClock(async (now) => {
+      const { fetchImpl, calls } = makeFetch([rootSpan('t', now - 60_000, now - 30_000)]);
+      await listRecentTraces(new SidecarClient({ fetchImpl }), { withinMinutes: 5 });
 
-    const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
-    if (!sent) throw new Error('expected an /api/events call');
-    const since = Number(sent.searchParams.get('since'));
-    // Exactly the requested window, not the window plus a flush-interval margin.
-    expect(now - since).toBeGreaterThanOrEqual(5 * 60_000);
-    expect(now - since).toBeLessThan(5 * 60_000 + 1_000);
+      const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
+      if (!sent) throw new Error('expected an /api/events call');
+      const since = Number(sent.searchParams.get('since'));
+      // EXACTLY the requested window, not the window plus a flush-interval margin.
+      // The clock is pinned, so this is an equality, not a tolerance: a margin of
+      // even 1ms moves `since` earlier and fails here. See `withPinnedClock`.
+      expect(now - since).toBe(5 * 60_000);
+    });
   });
 
   it('falls back to the ingest timestamp when a span has no startTimeUnixNano', async () => {
@@ -462,6 +511,96 @@ describe('search_logs', () => {
   });
 });
 
+describe('search_logs includeSpans time axis (#110)', () => {
+  function nano(ms: number): string {
+    return `${BigInt(ms) * 1_000_000n}n`;
+  }
+
+  /** A span that STARTED at `startMs` but was INGESTED at `ingestMs` (batch flush). */
+  function batchedSpan(name: string, startMs: number, ingestMs: number): SidecarEvent {
+    return {
+      type: 'span',
+      timestamp: ingestMs,
+      data: {
+        traceId: 'trace-mixed',
+        spanId: `span-${name}`,
+        name,
+        kind: 'SERVER',
+        startTimeUnixNano: nano(startMs),
+        endTimeUnixNano: nano(ingestMs),
+        serviceName: 'web',
+        status: { code: 'OK' },
+        attributes: {},
+      },
+    };
+  }
+
+  function emittedLog(message: string, atMs: number): SidecarEvent {
+    return {
+      type: 'log',
+      timestamp: atMs,
+      data: { level: 'info', message, serviceName: 'web', attributes: {} },
+    };
+  }
+
+  it('orders a mixed log+span set by when things HAPPENED, not by ingest', async () => {
+    // The two axes are made to disagree, which is the only way to tell them apart:
+    // the request STARTED first (10s) but flushed last (90s), while the log was
+    // emitted in between (50s) and carries its own emit time.
+    //
+    // Read as a timeline, "newest first" must be log-then-span. Sorting the mixed
+    // set on raw `timestamp` puts the span first — it compares the span's INGEST
+    // stamp against the log's EMIT stamp, which are different clocks.
+    const span = batchedSpan('GET /api/slow', 10_000, 90_000);
+    const log = emittedLog('handled request', 50_000);
+
+    const { fetchImpl } = makeFetch([span, log]);
+    const { results } = await searchLogs(new SidecarClient({ fetchImpl }), {
+      includeSpans: true,
+    });
+
+    expect(results.map((r) => r.data.message ?? r.data.name)).toEqual([
+      'handled request',
+      'GET /api/slow',
+    ]);
+  });
+
+  it('breaks same-instant ties deterministically rather than echoing sidecar order', async () => {
+    // A whole export batch normally shares one instant, so without an intrinsic
+    // tiebreak the comparator returns 0 for every pair and the result is just
+    // whatever order the sidecar happened to return — two reads of the same data
+    // could disagree. Same events, two arrival orders, one answer.
+    const a = batchedSpan('alpha', 10_000, 90_000);
+    const b = batchedSpan('bravo', 10_000, 90_000);
+
+    const forward = await searchLogs(
+      new SidecarClient({ fetchImpl: makeFetch([a, b]).fetchImpl }),
+      {
+        includeSpans: true,
+      },
+    );
+    const reversed = await searchLogs(
+      new SidecarClient({ fetchImpl: makeFetch([b, a]).fetchImpl }),
+      { includeSpans: true },
+    );
+
+    expect(forward.results.map((r) => r.data.name)).toEqual(
+      reversed.results.map((r) => r.data.name),
+    );
+  });
+
+  it('still orders a logs-only search by emit time (the path that was already correct)', async () => {
+    // #110's scope correction: only the includeSpans path was wrong. Logs carry
+    // their own emit time, so the default path must be unchanged by the fix.
+    const older = emittedLog('older', 10_000);
+    const newer = emittedLog('newer', 50_000);
+
+    const { fetchImpl } = makeFetch([older, newer]);
+    const { results } = await searchLogs(new SidecarClient({ fetchImpl }), {});
+    expect(results.map((r) => r.data.message)).toEqual(['newer', 'older']);
+  });
+});
+
 describe('get_errors', () => {
   it('returns error spans with stack traces, newest first', async () => {
     const { errors } = await getErrors(client());
@@ -540,15 +679,16 @@ describe('get_errors span-start axis (#106)', () => {
     // after span start, so the ingest-axis `since` already returns a strict SUPERSET.
     // Filtering that superset client-side is exact and costs zero extra bytes; an
     // over-fetch margin would buy nothing. (Passes in RED by design.)
-    const now = Date.now();
-    const { fetchImpl, calls } = makeFetch([errSpan('e', now - 60_000, now - 30_000)]);
-    await getErrors(new SidecarClient({ fetchImpl }), { withinMinutes: 5 });
+    await withPinnedClock(async (now) => {
+      const { fetchImpl, calls } = makeFetch([errSpan('e', now - 60_000, now - 30_000)]);
+      await getErrors(new SidecarClient({ fetchImpl }), { withinMinutes: 5 });
 
-    const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
-    if (!sent) throw new Error('expected an /api/events call');
-    const since = Number(sent.searchParams.get('since'));
-    expect(now - since).toBeGreaterThanOrEqual(5 * 60_000);
-    expect(now - since).toBeLessThan(5 * 60_000 + 1_000);
+      const sent = calls.map((u) => new URL(u)).find((u) => u.pathname === '/api/events');
+      if (!sent) throw new Error('expected an /api/events call');
+      const since = Number(sent.searchParams.get('since'));
+      // Exact, not tolerant — the clock is pinned. See `withPinnedClock`.
+      expect(now - since).toBe(5 * 60_000);
+    });
   });
 
   it('orders same-batch errors by span start, not by ingest/array order', async () => {
