@@ -94,7 +94,9 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
         withinMinutes: z
           .number()
           .optional()
-          .describe('Only traces started within the last N minutes'),
+          .describe(
+            'Only traces whose request STARTED within the last N minutes (span start, not ingest time)',
+          ),
         errorsOnly: z.boolean().optional().describe('Only include traces containing an error span'),
         limit: z.number().optional().describe('Max traces to return (default 50)'),
       },

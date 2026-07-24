@@ -201,7 +201,7 @@ export interface ListRecentTracesArgs {
   /** Filter to traces whose root status matches, e.g. `ERROR` or an HTTP code like `500`. */
   status?: string;
   service?: string;
-  /** Only include traces started within the last N minutes. */
+  /** Only include traces whose root span STARTED within the last N minutes. */
   withinMinutes?: number;
   /** Only include error traces. */
   errorsOnly?: boolean;
@@ -215,6 +215,22 @@ export interface ListRecentTracesArgs {
  * "Newest" means the root span's START time, not when the sidecar ingested it:
  * a whole export batch shares one ingest timestamp, so ingest order cannot tell
  * apart two requests that flushed together (#101).
+ *
+ * `withinMinutes` is likewise a SPAN-START window (#104), matching what its schema
+ * always claimed. The sidecar's `?since=` can only filter on ingest time, so the
+ * window is applied in two steps — and that costs nothing extra, because a span is
+ * always ingested at or after it started:
+ *
+ *     spanStart > T  =>  ingest >= spanStart > T
+ *
+ * So the ingest-axis `since` already returns a strict SUPERSET of the traces a
+ * span-start window wants: it can over-include but can never drop one. We pass the
+ * same `since` we always did (no over-fetch margin — that would buy nothing) and
+ * then drop the over-included traces here. The defect this removes is the
+ * over-inclusion: ingest lags start by the span's own DURATION plus up to one
+ * BatchSpanProcessor delay, so a long-running request that began well outside the
+ * window still landed inside it — and long-running requests are exactly the ones
+ * someone asking "what happened in the last 5 minutes" is hunting.
  */
 export async function listRecentTraces(
   client: SidecarClient,
@@ -228,6 +244,14 @@ export async function listRecentTraces(
   const byTrace = groupByTrace(spans);
 
   let summaries = [...byTrace.entries()].map(([id, s]) => summarizeTrace(id, s));
+
+  if (since !== undefined) {
+    // Re-apply the window on the span-start axis (#104). Mirrors the sidecar's
+    // exclusive `since` so both steps mean the same thing. A summary with no
+    // startTime at all is kept: we have no basis to exclude it, and the sidecar
+    // already vouched for it on the ingest axis.
+    summaries = summaries.filter((t) => t.startTime === undefined || t.startTime > since);
+  }
 
   if (args.route) {
     const needle = args.route.toLowerCase();
@@ -264,6 +288,10 @@ export interface SpanTreeNode {
   status?: string;
   statusCode?: number;
   durationMs?: number;
+  /**
+   * Epoch ms when the span STARTED (not when the sidecar ingested it). Falls back
+   * to the ingest timestamp for spans with no `startTimeUnixNano` (#103).
+   */
   startTime: number;
   attributes: Record<string, unknown>;
   children: SpanTreeNode[];
@@ -291,7 +319,7 @@ function toNode(span: SpanEvent): SpanTreeNode {
     status: span.data.status?.code,
     statusCode: statusCode(span),
     durationMs: durationMs(span),
-    startTime: span.timestamp,
+    startTime: spanStartMs(span),
     attributes: span.data.attributes,
     children: [],
   };
@@ -301,6 +329,13 @@ function toNode(span: SpanEvent): SpanTreeNode {
  * Build a parent→child forest from a flat span list. Spans whose parent is not
  * present in the set (e.g. an upstream span from another service) are treated as
  * roots so nothing is silently dropped.
+ *
+ * Siblings are ordered by SPAN START, not sidecar ingest time (#103). This matters
+ * more here than in the trace list (#101): every span of one trace normally flushes
+ * in the SAME export batch, so they all share one ingest timestamp and an
+ * ingest-ordered sort tie-breaks on nothing — leaving whatever order the sidecar
+ * happened to return. Sibling order is how a reader infers sequential-vs-concurrent
+ * execution, so that is a wrong answer, not a cosmetic one.
  */
 export function buildSpanTree(spans: SpanEvent[]): SpanTreeNode[] {
   const nodes = new Map<string, SpanTreeNode>();
@@ -318,7 +353,16 @@ export function buildSpanTree(spans: SpanEvent[]): SpanTreeNode[] {
     else roots.push(node);
   }
 
-  const byStart = (a: SpanTreeNode, b: SpanTreeNode) => a.startTime - b.startTime;
+  // Earliest-started first. spanId breaks genuine simultaneity (a concurrent
+  // fan-out really does start two children at the same ms) so the order is the
+  // same on every call regardless of the order the sidecar returned events in —
+  // a reader must never see two renderings of one trace disagree.
+  const byStart = (a: SpanTreeNode, b: SpanTreeNode) => {
+    const delta = a.startTime - b.startTime;
+    if (delta !== 0) return delta;
+    const [x, y] = [a.spanId ?? '', b.spanId ?? ''];
+    return x < y ? -1 : x > y ? 1 : 0;
+  };
   const sortRec = (n: SpanTreeNode) => {
     n.children.sort(byStart);
     n.children.forEach(sortRec);
