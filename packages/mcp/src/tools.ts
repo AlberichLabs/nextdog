@@ -20,6 +20,7 @@
 import type { EventQuery, ReplayPayload, ReplayResult, SidecarClient } from './client';
 import { deriveFacets, type Facet } from './facets';
 import { matchesQuery } from './matcher';
+import { buildMeta, notice, type TelemetryMeta, type TelemetryRead, withNotice } from './meta';
 import { redactEvents, stripSensitiveHeaders } from './redact';
 import { parseStackFrames, type StackFrame } from './stack-frames';
 import { isLog, isSpan, type SidecarEvent, type SpanEvent } from './types';
@@ -27,12 +28,42 @@ import { isLog, isSpan, type SidecarEvent, type SpanEvent } from './types';
 const DEFAULT_LIMIT = 50;
 
 /**
- * The ONLY way tools read events: fetch from the sidecar, then redact credential
- * headers before anything leaves the machine. Centralizing this is the #60
- * invariant — a new tool that calls `loadEvents` inherits redaction for free.
+ * The ONLY way tools read events: fetch from the sidecar, redact credential headers
+ * before anything leaves the machine, and record the PROVENANCE of the read.
+ * Centralizing this is the #60 invariant — a new tool that calls `loadEvents`
+ * inherits redaction for free.
+ *
+ * It now returns {@link TelemetryRead} rather than a bare array (#113). That is the
+ * point, not an inconvenience: because `meta` is a REQUIRED field on every reading
+ * tool's result type, a new tool cannot compile without threading provenance
+ * through, so "an empty result must be distinguishable from a failed one" is
+ * enforced by the compiler instead of by a reviewer remembering. Same trick as the
+ * redaction chokepoint above, applied to truthfulness about emptiness.
+ *
+ * `windowMs` is the caller's `withinMinutes` in ms; it lets the read notice that the
+ * requested window reaches back past the sidecar's own start (the #112 aftermath).
+ * Health is fetched alongside the events and is non-fatal — a missing `/health`
+ * degrades what we can report, it never fails a query that otherwise succeeded.
  */
-async function loadEvents(client: SidecarClient, query: EventQuery = {}): Promise<SidecarEvent[]> {
-  return redactEvents(await client.events(query));
+async function loadEvents(
+  client: SidecarClient,
+  query: EventQuery = {},
+  opts: { windowMs?: number } = {},
+): Promise<TelemetryRead<SidecarEvent>> {
+  const [raw, health] = await Promise.all([client.events(query), client.health()]);
+  const events = redactEvents(raw);
+  return {
+    events,
+    meta: buildMeta(events.map(eventTimeMs), {
+      uptimeSec: health?.uptime,
+      windowMs: opts.windowMs,
+    }),
+  };
+}
+
+/** `withinMinutes` as milliseconds, for the provenance window check. */
+function windowMsOf(withinMinutes?: number): number | undefined {
+  return withinMinutes !== undefined ? withinMinutes * 60_000 : undefined;
 }
 
 function route(event: SidecarEvent): string | undefined {
@@ -258,10 +289,14 @@ export interface ListRecentTracesArgs {
 export async function listRecentTraces(
   client: SidecarClient,
   args: ListRecentTracesArgs = {},
-): Promise<{ traces: TraceSummary[] }> {
+): Promise<{ traces: TraceSummary[]; meta: TelemetryMeta }> {
   const since = sinceFromWithinMinutes(args.withinMinutes);
 
-  const events = await loadEvents(client, { type: 'span', service: args.service, since });
+  const { events, meta } = await loadEvents(
+    client,
+    { type: 'span', service: args.service, since },
+    { windowMs: windowMsOf(args.withinMinutes) },
+  );
   const spans = events.filter(isSpan);
   const byTrace = groupByTrace(spans);
 
@@ -300,7 +335,7 @@ export async function listRecentTraces(
     if (delta !== 0) return delta;
     return a.traceId < b.traceId ? -1 : a.traceId > b.traceId ? 1 : 0;
   });
-  return { traces: summaries.slice(0, args.limit ?? DEFAULT_LIMIT) };
+  return { traces: summaries.slice(0, args.limit ?? DEFAULT_LIMIT), meta };
 }
 
 /** One node in the reconstructed span tree. */
@@ -411,6 +446,7 @@ export interface GetTraceResult {
   found: boolean;
   spanTree: SpanTreeNode[];
   logs: CorrelatedLog[];
+  meta: TelemetryMeta;
 }
 
 /**
@@ -426,15 +462,15 @@ export async function getTrace(
   client: SidecarClient,
   args: { traceId: string },
 ): Promise<GetTraceResult> {
-  const events = (await loadEvents(client, { traceId: args.traceId })).filter(
-    (e) => e.data.traceId === args.traceId,
-  );
+  const { events: fetched, meta } = await loadEvents(client, { traceId: args.traceId });
+  const events = fetched.filter((e) => e.data.traceId === args.traceId);
   const spans = events.filter(isSpan);
   const logs = events.filter(isLog);
 
   return {
     traceId: args.traceId,
     found: spans.length > 0 || logs.length > 0,
+    meta,
     spanTree: buildSpanTree(spans),
     logs: logs
       .map((l) => ({
@@ -472,14 +508,14 @@ export interface SearchLogsArgs {
 export async function searchLogs(
   client: SidecarClient,
   args: SearchLogsArgs = {},
-): Promise<{ results: SidecarEvent[]; count: number }> {
-  const events = await loadEvents(client, args.includeSpans ? {} : { type: 'log' });
+): Promise<{ results: SidecarEvent[]; count: number; meta: TelemetryMeta }> {
+  const { events, meta } = await loadEvents(client, args.includeSpans ? {} : { type: 'log' });
   const filter = args.filter ?? '';
   const matched = events
     .filter((e) => matchesQuery(e, filter))
     .sort(byRecencyDesc)
     .slice(0, args.limit ?? DEFAULT_LIMIT);
-  return { results: matched, count: matched.length };
+  return { results: matched, count: matched.length, meta };
 }
 
 export interface ErrorSpanSummary {
@@ -566,9 +602,13 @@ function codeSource(span: SpanEvent): ErrorSpanSummary['source'] | undefined {
 export async function getErrors(
   client: SidecarClient,
   args: { service?: string; withinMinutes?: number; limit?: number } = {},
-): Promise<{ errors: ErrorSpanSummary[] }> {
+): Promise<{ errors: ErrorSpanSummary[]; meta: TelemetryMeta }> {
   const since = sinceFromWithinMinutes(args.withinMinutes);
-  const events = await loadEvents(client, { type: 'span', service: args.service, since });
+  const { events, meta } = await loadEvents(
+    client,
+    { type: 'span', service: args.service, since },
+    { windowMs: windowMsOf(args.withinMinutes) },
+  );
   const errors = withinWindow(events, since)
     .filter(isSpan)
     .filter(isErrorSpan)
@@ -593,7 +633,7 @@ export async function getErrors(
         timestamp: spanStartMs(s),
       };
     });
-  return { errors };
+  return { errors, meta };
 }
 
 // ---------------------------------------------------------------------------
@@ -660,6 +700,7 @@ export interface EventsSinceResult {
   events: SidecarEvent[];
   /** Max event timestamp seen — poll from here next to chain without gaps/dupes. */
   nextCursor: number;
+  meta: TelemetryMeta;
 }
 
 /**
@@ -679,7 +720,7 @@ export async function eventsSince(
   client: SidecarClient,
   args: EventsSinceArgs = {},
 ): Promise<EventsSinceResult> {
-  const fetched = await loadEvents(client, { since: args.cursor });
+  const { events: fetched, meta } = await loadEvents(client, { since: args.cursor });
   const sorted = [...fetched].sort((a, b) => a.timestamp - b.timestamp);
   const matched = sorted.filter((e) => matchesQuery(e, args.filter ?? ''));
 
@@ -696,7 +737,7 @@ export async function eventsSince(
     nextCursor = args.cursor ?? 0;
   }
 
-  return { events: out, nextCursor };
+  return { events: out, nextCursor, meta };
 }
 
 export interface WaitForEventArgs {
@@ -715,6 +756,13 @@ export interface WaitForEventResult {
   timedOut: boolean;
   events: SidecarEvent[];
   nextCursor: number;
+  /**
+   * Provenance of the LAST poll. This is where a timeout stops being ambiguous: a
+   * timeout with a clean `meta` means the event genuinely never arrived, while a
+   * timeout whose meta carries `no_data_in_window` means nothing was being captured
+   * at all and the wait proved nothing about the app (#113).
+   */
+  meta: TelemetryMeta;
 }
 
 /** Default and hard cap for `wait_for_event`'s bounded poll loop. */
@@ -748,16 +796,16 @@ export async function waitForEvent(
   let cursor = args.cursor;
 
   for (;;) {
-    const { events, nextCursor } = await eventsSince(client, {
+    const { events, nextCursor, meta } = await eventsSince(client, {
       cursor,
       filter: args.predicate,
     });
     if (events.length > 0) {
-      return { matched: true, timedOut: false, events, nextCursor };
+      return { matched: true, timedOut: false, events, nextCursor, meta };
     }
     cursor = nextCursor;
     if (Date.now() >= deadline) {
-      return { matched: false, timedOut: true, events: [], nextCursor: cursor ?? 0 };
+      return { matched: false, timedOut: true, events: [], nextCursor: cursor ?? 0, meta };
     }
     await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
   }
@@ -819,6 +867,7 @@ export interface AggregateArgs {
 export interface AggregateResult {
   groupBy: string;
   groups: Array<{ key: string; count: number }>;
+  meta: TelemetryMeta;
 }
 
 /**
@@ -835,7 +884,12 @@ export async function aggregate(
   args: AggregateArgs,
 ): Promise<AggregateResult> {
   const since = sinceFromWithinMinutes(args.withinMinutes);
-  const events = withinWindow(await loadEvents(client, { since }), since);
+  const { events: loaded, meta } = await loadEvents(
+    client,
+    { since },
+    { windowMs: windowMsOf(args.withinMinutes) },
+  );
+  const events = withinWindow(loaded, since);
   const matched = events.filter((e) => matchesQuery(e, args.filter ?? ''));
 
   const counts = new Map<string, number>();
@@ -848,7 +902,7 @@ export async function aggregate(
     .map(([key, count]) => ({ key, count }))
     .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
 
-  return { groupBy: args.groupBy, groups };
+  return { groupBy: args.groupBy, groups, meta };
 }
 
 /** The comparison an `assert` checks the matched count against. Provide exactly one. */
@@ -871,6 +925,14 @@ export interface AssertResult {
   actual: number;
   /** First matching event (redacted), when there is one. */
   sample?: SidecarEvent;
+  /**
+   * Provenance (#113). Load-bearing on THIS tool above all others: `assert` is what
+   * an agent calls to decide whether a fix worked, and `{ exists: false }` PASSES on
+   * an empty result. So a sidecar holding no telemetry at all makes every
+   * absence-assertion pass — a green light produced by measuring nothing. Check
+   * `meta.notices` before trusting a pass.
+   */
+  meta: TelemetryMeta;
 }
 
 function evaluateExpect(actual: number, expect: AssertExpect): boolean {
@@ -916,7 +978,12 @@ export async function assertTelemetry(
   args: AssertArgs,
 ): Promise<AssertResult> {
   const since = sinceFromWithinMinutes(args.withinMinutes);
-  const events = withinWindow(await loadEvents(client, { since }), since);
+  const { events: loaded, meta } = await loadEvents(
+    client,
+    { since },
+    { windowMs: windowMsOf(args.withinMinutes) },
+  );
+  const events = withinWindow(loaded, since);
   const matched = events.filter((e) => matchesQuery(e, args.filter)).sort(byRecencyDesc);
 
   const actual = matched.length;
@@ -924,6 +991,7 @@ export async function assertTelemetry(
     pass: evaluateExpect(actual, args.expect),
     actual,
     sample: matched[0],
+    meta,
   };
 }
 
@@ -931,12 +999,31 @@ export async function assertTelemetry(
 // v2 depth — describe the query surface, scope parallel-safe repros (#89/#90/#91)
 // ---------------------------------------------------------------------------
 
+/** A facet as returned by `describe_telemetry`: values are capped, counts are not. */
+export interface BoundedFacet extends Facet {
+  /** Distinct values that EXIST, before the `valueLimit` cap. Always exact. */
+  totalValues: number;
+  /** True when `values` is a prefix of the real list. */
+  truncated: boolean;
+}
+
 export interface DescribeTelemetryResult {
   /** Distinct service names known to the sidecar (`/api/services`). */
   services: string[];
   /** Facets (services, routes, attribute keys) with observed values + counts. */
-  facets: Facet[];
+  facets: BoundedFacet[];
+  meta: TelemetryMeta;
 }
+
+export interface DescribeTelemetryArgs {
+  /** Return only this facet key (e.g. `route`, `rpc.procedure`) instead of all of them. */
+  facet?: string;
+  /** Max values per facet (default 20). Counts and `totalValues` stay exact. */
+  valueLimit?: number;
+}
+
+/** Default cap on values returned per facet. */
+const DEFAULT_FACET_VALUE_LIMIT = 20;
 
 /**
  * describe_telemetry — introspect the filterable surface so the agent can
@@ -946,10 +1033,51 @@ export interface DescribeTelemetryResult {
  * high-cardinality DENY-LIST across verbatim — so this introspection tool can't
  * become a credential-leak side channel. Events are read through `loadEvents`, so
  * credential headers are already stripped before faceting (#60).
+ *
+ * BOUNDED OUTPUT (#113): on a real app's telemetry volume this returned every
+ * distinct value of every facet and blew the MCP tool-output limit, so the one tool
+ * whose entire job is orientation-before-guessing was unusable exactly when it was
+ * needed. Values are now capped per facet, `facet` narrows to a single key, and
+ * `valueLimit` pages deeper.
+ *
+ * The cap is on VALUES ONLY. `totalValues` and every `count` remain exact, so the
+ * shape of the data is never misreported — truncation loses detail, it must never
+ * silently understate a distribution. That distinction is the same one this whole
+ * issue is about: a partial answer has to announce that it is partial.
  */
-export async function describeTelemetry(client: SidecarClient): Promise<DescribeTelemetryResult> {
-  const [events, services] = await Promise.all([loadEvents(client), client.services()]);
-  return { services, facets: deriveFacets(events) };
+export async function describeTelemetry(
+  client: SidecarClient,
+  args: DescribeTelemetryArgs = {},
+): Promise<DescribeTelemetryResult> {
+  const [{ events, meta }, services] = await Promise.all([
+    loadEvents(client),
+    client.services(),
+  ]);
+
+  const valueLimit = Math.max(1, args.valueLimit ?? DEFAULT_FACET_VALUE_LIMIT);
+  const all = deriveFacets(events);
+  const selected = args.facet ? all.filter((f) => f.key === args.facet) : all;
+
+  const facets: BoundedFacet[] = selected.map((f) => ({
+    ...f,
+    values: f.values.slice(0, valueLimit),
+    totalValues: f.values.length,
+    truncated: f.values.length > valueLimit,
+  }));
+
+  const truncatedKeys = facets.filter((f) => f.truncated).map((f) => f.key);
+  const finalMeta = truncatedKeys.length
+    ? withNotice(
+        meta,
+        notice(
+          'results_truncated',
+          `Truncated facets: ${truncatedKeys.join(', ')}. Re-query with ` +
+            `{ facet: "<key>", valueLimit: <n> } to see more.`,
+        ),
+      )
+    : meta;
+
+  return { services, facets, meta: finalMeta };
 }
 
 /**
@@ -1018,6 +1146,7 @@ export interface GetRunResult {
   label: string;
   events: SidecarEvent[];
   count: number;
+  meta: TelemetryMeta;
 }
 
 /** True if an event was stamped with exactly this run label. */
@@ -1048,8 +1177,18 @@ function eventInRun(event: SidecarEvent, label: string): boolean {
  * breaks genuine same-millisecond ties on an intrinsic key, so repeated calls agree.
  */
 export async function getRun(client: SidecarClient, args: GetRunArgs): Promise<GetRunResult> {
-  const events = (await loadEvents(client))
-    .filter((e) => eventInRun(e, args.label))
-    .sort(byRecencyDesc);
-  return { label: args.label, events, count: events.length };
+  const { events: loaded, meta } = await loadEvents(client);
+  const events = loaded.filter((e) => eventInRun(e, args.label)).sort(byRecencyDesc);
+
+  // An unmatched label is the single most misleading empty result on this surface
+  // (#113). `begin_run` → drive traffic → `get_run` returns `[]` reads as "the run
+  // produced nothing", but the far likelier cause is that the request was never
+  // STAMPED: run scoping depends on the x-nextdog-run header being recorded as a
+  // span attribute, which only happens on instrumented SERVER request spans and
+  // notably NOT on server-component page routes. The traffic happened, the spans
+  // exist, and the run is empty anyway. Say so rather than let it read as a finding.
+  const finalMeta =
+    events.length === 0 ? withNotice(meta, notice('run_label_unmatched')) : meta;
+
+  return { label: args.label, events, count: events.length, meta: finalMeta };
 }

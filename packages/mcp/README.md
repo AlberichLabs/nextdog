@@ -21,6 +21,41 @@ cost. Read-only: it never mutates sidecar state.
 | `search_logs` | Search telemetry with the **same Datadog-style grammar the dashboard search bar uses** — `level:error`, `service:web`, `status:ERROR`, `route:/api`, `!` / `-` negation, `OR` groups, free text. Logs only by default; set `includeSpans: true` to also match spans. |
 | `get_errors` | Recent error spans (status `ERROR` or HTTP ≥ 500) with captured stack traces. Optional `service`, `withinMinutes`, `limit`. The returned `timestamp` is when the request **started**. |
 
+### Trusting an empty result (`meta`)
+
+**An error is never reported as an empty result.** If the sidecar cannot be reached,
+every tool raises a tool error — it never returns `[]`. Empty means *I looked and
+there was nothing*; an error means *I could not look*.
+
+Some empty answers are still not findings, though, because the sidecar answered but
+had nothing useful to answer with. So **every event-reading tool returns a `meta`
+block**:
+
+| Field | Meaning |
+| --- | --- |
+| `eventsScanned` | Events examined before filtering. **`0` means an empty result says nothing about your query.** |
+| `observedFrom` / `observedTo` | Epoch-ms bounds of the data actually examined. |
+| `sidecarUptimeSec` | Sidecar process uptime, to sanity-check any answer. |
+| `notices` | Structural reasons this result may not mean what it looks like. |
+
+`notices` is the discriminator:
+
+- **empty result + `notices: []`** → a trustworthy negative. The thing really is not there.
+- **empty result + notices** → not a finding. Read the notice and re-query.
+
+Notice codes: `no_data_in_window` (nothing was captured at all),
+`sidecar_restarted_within_window` (your window predates the sidecar's own start, so
+part of it was never observed — see [idle shutdown](#if-the-sidecar-disappears-mid-session-idle-shutdown)),
+`run_label_unmatched` (a run label matched nothing, often because the request was
+never stamped), `results_truncated` (output capped; counts are still exact).
+
+Genuine negatives stay clean — if every empty answer were flagged, the flag would
+carry no information.
+
+> `assert` is where this matters most: `expect: { exists: false }` **passes** on an
+> empty result, so a sidecar holding no telemetry makes every absence-assertion pass.
+> Check `meta.notices` before trusting a green light.
+
 ### Time semantics
 
 Every tool that orders results or takes a `withinMinutes` window resolves time as

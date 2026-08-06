@@ -114,8 +114,20 @@ export const ALL_EVENTS: SidecarEvent[] = [
   logCheckoutError,
 ];
 
+export interface MakeFetchOptions {
+  /**
+   * Sidecar process uptime in seconds, as reported by `/health`. Lets a test say
+   * "this sidecar started N seconds ago" so the #113 restart notice can be
+   * exercised without waiting on a real process lifecycle.
+   */
+  uptimeSec?: number;
+}
+
 /** Build a fake fetch that serves `/api/events`, `/api/services`, `/health`. */
-export function makeFetch(events: SidecarEvent[] = ALL_EVENTS): {
+export function makeFetch(
+  events: SidecarEvent[] = ALL_EVENTS,
+  options: MakeFetchOptions = {},
+): {
   fetchImpl: typeof fetch;
   calls: string[];
 } {
@@ -126,7 +138,14 @@ export function makeFetch(events: SidecarEvent[] = ALL_EVENTS): {
     const u = new URL(url);
 
     if (u.pathname === '/health') {
-      return jsonResponse({ status: 'ok' });
+      // Mirrors the real sidecar's payload (`core/src/server.ts` GET /health),
+      // which has always included `uptime` from `process.uptime()`.
+      return jsonResponse({
+        status: 'ok',
+        service: 'nextdog-sidecar',
+        version: '0.0.0-test',
+        uptime: options.uptimeSec ?? 86_400,
+      });
     }
     if (u.pathname === '/api/services') {
       const names = [...new Set(events.map((e) => e.data.serviceName))];

@@ -91,6 +91,15 @@ export interface ReplayPreparedResult {
 
 export type ReplayResult = ReplaySendResult | ReplayPreparedResult;
 
+/** Payload of the sidecar's `GET /health` (`core/src/server.ts`). */
+export interface SidecarHealth {
+  status?: string;
+  service?: string;
+  version?: string;
+  /** Sidecar process uptime in SECONDS (`process.uptime()`). */
+  uptime?: number;
+}
+
 export interface SidecarClientOptions {
   baseUrl?: string;
   /** Per-request timeout in ms. Defaults to 5000. */
@@ -178,6 +187,23 @@ export class SidecarClient {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Sidecar `/health`, including process `uptime` (seconds).
+   *
+   * Uptime is what lets a tool tell "there is genuinely nothing" from "this sidecar
+   * has only existed for 20 seconds and the window you asked about predates it"
+   * (#113). Returns `undefined` rather than throwing when `/health` does not answer:
+   * a missing uptime must degrade the provenance we can report, never fail a query
+   * that otherwise succeeded.
+   */
+  async health(): Promise<SidecarHealth | undefined> {
+    try {
+      return await this.getJson<SidecarHealth>('/health');
+    } catch {
+      return undefined;
     }
   }
 
