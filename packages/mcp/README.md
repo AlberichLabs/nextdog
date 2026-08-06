@@ -68,6 +68,26 @@ reachable, every tool returns a clear error telling you to start your dev server
 
 Set `NEXTDOG_URL` to point at a non-default address.
 
+### If the sidecar disappears mid-session (idle shutdown)
+
+The sidecar is a **separate process from your dev server, with its own lifecycle**.
+It self-shuts-down after 60s of inactivity. Reading through this MCP server counts
+as activity, so an ordinary session keeps it alive — but a long silent pause with no
+queries, no traffic and no open dashboard can still let the window elapse.
+
+If tools start failing to connect partway through a session, that is the likely
+cause. Restart your dev server to respawn the sidecar, and disable the timer for the
+rest of the session:
+
+```bash
+NEXTDOG_IDLE_MS=0 pnpm dev
+```
+
+A connection failure is reported as a **tool error**, never as an empty result — an
+empty result always means "I looked and there was nothing", never "I could not
+look". See `meta.notices` on every tool result for the weaker version of the same
+signal (e.g. telemetry that predates a sidecar restart).
+
 > **Reading history after the dev server stops** — NextDog also persists telemetry
 > as NDJSON at `~/.nextdog/data` (24h retention). A FileStore-direct fallback that
 > reads that file when the sidecar is down is a planned follow-up; today this server

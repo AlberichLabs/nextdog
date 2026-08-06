@@ -166,6 +166,58 @@ describe('idle self-shutdown (#79)', () => {
     expect(onExit).not.toHaveBeenCalled();
   });
 
+  // #112: an MCP consumer is bursty and silent between bursts — it reads the
+  // query API and never ingests telemetry or opens the dashboard SSE stream. Before
+  // this fix only ingest and SSE (dis)connects refreshed the idle clock, so a
+  // sidecar could shut down UNDER an actively-querying agent, and every query after
+  // that returned a connection error the agent had no path from to the cause.
+  it('stays up while an MCP client is polling the read API (#112)', async () => {
+    const port = 16825;
+    const onExit = vi.fn();
+    const server = await createServer({ port, dataDir, idleMs: 200, onExit });
+    servers.push(server);
+
+    // No ingest, no SSE — reads only, exactly what an MCP session looks like.
+    for (let i = 0; i < 6; i++) {
+      await fetch(`http://localhost:${port}/api/events`);
+      await sleep(70);
+    }
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it('treats /api/spans and /api/services reads as activity too (#112)', async () => {
+    const port = 16826;
+    const onExit = vi.fn();
+    const server = await createServer({ port, dataDir, idleMs: 200, onExit });
+    servers.push(server);
+
+    for (let i = 0; i < 3; i++) {
+      await fetch(`http://localhost:${port}/api/spans?last=10`);
+      await sleep(70);
+      await fetch(`http://localhost:${port}/api/services`);
+      await sleep(70);
+    }
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  // The guard must not become "never idle out": a health probe is what a liveness
+  // checker sends, not evidence anyone is using the sidecar, so it must NOT keep it
+  // alive. Otherwise any monitoring loop pins the process forever.
+  it('does NOT count /health probes as activity (#112)', async () => {
+    const port = 16827;
+    const onExit = vi.fn();
+    const server = await createServer({ port, dataDir, idleMs: 150, onExit });
+    servers.push(server);
+
+    for (let i = 0; i < 4; i++) {
+      // Shutdown is the EXPECTED outcome here, so once it happens the probe itself
+      // stops connecting. Swallow that — the assertion below is the real check.
+      await fetch(`http://localhost:${port}/health`).catch(() => undefined);
+      await sleep(60);
+    }
+    await vi.waitFor(() => expect(onExit).toHaveBeenCalledWith(0), { timeout: 3000 });
+  });
+
   it('is disabled when idleMs <= 0 (never self-shuts)', async () => {
     const port = 16824;
     const onExit = vi.fn();

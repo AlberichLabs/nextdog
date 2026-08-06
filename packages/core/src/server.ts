@@ -250,8 +250,16 @@ export function createServer(opts: ServerOptions): Promise<NextDogServer> {
     sseStream.broadcast(event);
   });
 
-  // Last moment there was activity — a telemetry ingest, or an SSE dashboard client
-  // connecting/disconnecting. The idle timer measures inactivity from here (#79).
+  // Last moment there was activity. "Activity" is any evidence that something is
+  // USING this sidecar: a telemetry ingest, an SSE dashboard client
+  // connecting/disconnecting, a read of the query API, or a replay (#79, #112).
+  //
+  // Reads count because an MCP consumer is bursty and silent between bursts — it
+  // never ingests and never opens the dashboard stream, so on the ingest-only rule
+  // the sidecar shut down underneath an actively-querying agent (#112). A liveness
+  // probe of `/health` deliberately does NOT count: it is what a monitor sends, not
+  // evidence of use, and counting it would make the idle window unreachable for
+  // anyone running one.
   let lastActivityAt = Date.now();
   const markActive = () => {
     lastActivityAt = Date.now();
@@ -379,6 +387,7 @@ export function createServer(opts: ServerOptions): Promise<NextDogServer> {
 
     // Query spans
     if (req.method === 'GET' && pathname === '/api/spans') {
+      markActive(); // a reader is using the sidecar (#112)
       const service = url.searchParams.get('service') ?? undefined;
       const traceId = url.searchParams.get('traceId') ?? undefined;
       const last = url.searchParams.has('last') ? Number(url.searchParams.get('last')) : undefined;
@@ -395,6 +404,7 @@ export function createServer(opts: ServerOptions): Promise<NextDogServer> {
     // Query events (spans AND logs) — full history from FileStore.
     // Supports browsing beyond the live RingBuffer and reloading logs on dashboard open.
     if (req.method === 'GET' && pathname === '/api/events') {
+      markActive(); // a reader is using the sidecar (#112)
       const service = url.searchParams.get('service') ?? undefined;
       const traceId = url.searchParams.get('traceId') ?? undefined;
       const typeParam = url.searchParams.get('type');
@@ -413,6 +423,7 @@ export function createServer(opts: ServerOptions): Promise<NextDogServer> {
 
     // List services
     if (req.method === 'GET' && pathname === '/api/services') {
+      markActive(); // a reader is using the sidecar (#112)
       return json(res, 200, { services: [...services] });
     }
 
@@ -425,6 +436,7 @@ export function createServer(opts: ServerOptions): Promise<NextDogServer> {
     //      hand it back (auth-stripped) so the UI can pre-fill its editor. No send.
     //   3. { spanId }                  — one-click replay of the captured request.
     if (req.method === 'POST' && pathname === '/api/replay') {
+      markActive(); // driving a repro is the most active thing a consumer does (#112)
       const parsed = await readJsonObject(req);
       if (!parsed.ok) {
         return json(res, 400, { error: 'invalid request body: expected a JSON object' });

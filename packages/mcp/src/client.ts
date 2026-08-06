@@ -26,9 +26,17 @@ export class SidecarUnavailableError extends Error {
     public readonly cause?: unknown,
   ) {
     super(
-      `Could not reach the NextDog sidecar at ${baseUrl}. ` +
-        `Make sure your dev server is running with NextDog enabled (the sidecar ` +
-        `normally starts automatically), or set NEXTDOG_URL to the correct address.`,
+      `Could not reach the NextDog sidecar at ${baseUrl}.\n` +
+        `The sidecar is a SEPARATE process from your dev server, with its own lifecycle.\n` +
+        `Most likely cause: it idle-shut-down. It exits after 60s with no telemetry, no ` +
+        `open dashboard and no queries — which is exactly what a pause in an ` +
+        `agent session looks like.\n` +
+        `Fix: restart your dev server to respawn it, and set NEXTDOG_IDLE_MS=0 to stop ` +
+        `it idling out for the rest of the session.\n` +
+        `Otherwise: make sure the dev server is running with NextDog enabled (the sidecar ` +
+        `normally starts automatically), or set NEXTDOG_URL to the correct address.\n` +
+        `IMPORTANT: this is a FAILURE TO READ, not a finding. It does not mean there is ` +
+        `no telemetry — no query was answered at all.`,
     );
     this.name = 'SidecarUnavailableError';
   }

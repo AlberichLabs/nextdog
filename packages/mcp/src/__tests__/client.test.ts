@@ -66,6 +66,17 @@ describe('SidecarClient', () => {
     await expect(client.events()).rejects.toThrow(/dev server is running/);
   });
 
+  // #112: the old message sent the reader to check the dev server — which is
+  // running, and which is what STARTED the sidecar. The single most likely cause of
+  // a mid-session disappearance is idle self-shutdown, and its fix lived only inside
+  // ~/.nextdog/sidecar.log. Both must be inline in the error a consumer actually sees.
+  it('names idle shutdown as a likely cause and gives the fix inline (#112)', async () => {
+    const fetchImpl = vi.fn().mockRejectedValue(new Error('down')) as unknown as typeof fetch;
+    const client = new SidecarClient({ baseUrl: 'http://localhost:6789', fetchImpl });
+    await expect(client.events()).rejects.toThrow(/idle/i);
+    await expect(client.events()).rejects.toThrow(/NEXTDOG_IDLE_MS=0/);
+  });
+
   it('passes an abortable timeout signal to fetch', async () => {
     const { fetchImpl } = makeFetch();
     const spy = vi.fn(fetchImpl);
