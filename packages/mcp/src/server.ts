@@ -249,8 +249,10 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
       title: 'Aggregate telemetry',
       description:
         'Count events grouped by a field (route, status, statusCode, service, level, method, ' +
-        'name, kind, or any attribute), optionally narrowed by a search_logs filter and a ' +
-        'recent time window. E.g. groupBy "route" over "status:ERROR" gives errors per route.',
+        'name, kind, rpc.procedure, or any attribute), optionally narrowed by a search_logs ' +
+        'filter and a recent time window. E.g. groupBy "route" over "status:ERROR" gives errors ' +
+        'per route. On tRPC apps, route is the resolved procedure path (/api/trpc/auth.login), ' +
+        'not the catch-all mount, so grouping does not collapse to one row.',
       inputSchema: {
         groupBy: z.string().describe('Field to group by (e.g. "route", "statusCode", "service")'),
         filter: z.string().optional().describe('search_logs filter grammar to narrow first'),

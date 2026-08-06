@@ -22,6 +22,7 @@ import { deriveFacets, type Facet } from './facets';
 import { matchesQuery } from './matcher';
 import { buildMeta, notice, type TelemetryMeta, type TelemetryRead, withNotice } from './meta';
 import { redactEvents, stripSensitiveHeaders } from './redact';
+import { RPC_PROCEDURE_ATTR, resolveEventRpcRoute } from './rpc-route';
 import { parseStackFrames, type StackFrame } from './stack-frames';
 import { isLog, isSpan, type SidecarEvent, type SpanEvent } from './types';
 
@@ -44,6 +45,14 @@ const DEFAULT_LIMIT = 50;
  * requested window reaches back past the sidecar's own start (the #112 aftermath).
  * Health is fetched alongside the events and is non-fatal — a missing `/health`
  * degrades what we can report, it never fails a query that otherwise succeeded.
+ *
+ * This is also where RPC mounts are resolved (#116). Doing it HERE is what keeps the
+ * rule out of every individual tool: `route()`, the `route:` token in `matcher.ts`,
+ * `aggregate`'s grouping, `list_recent_traces`'s filter and the facet derivation all
+ * read `http.route`, so normalizing once means none of them needs a
+ * framework-specific branch. Non-RPC events pass through untouched — see
+ * `rpc-route.ts` for why only a `[trpc]`-named segment qualifies and why resolving
+ * every dynamic segment would have been a regression for ordinary REST routes.
  */
 async function loadEvents(
   client: SidecarClient,
@@ -51,7 +60,7 @@ async function loadEvents(
   opts: { windowMs?: number } = {},
 ): Promise<TelemetryRead<SidecarEvent>> {
   const [raw, health] = await Promise.all([client.events(query), client.health()]);
-  const events = redactEvents(raw);
+  const events = redactEvents(raw).map(resolveEventRpcRoute);
   return {
     events,
     meta: buildMeta(events.map(eventTimeMs), {
@@ -1026,6 +1035,41 @@ export interface DescribeTelemetryArgs {
 const DEFAULT_FACET_VALUE_LIMIT = 20;
 
 /**
+ * `rpc.procedure` as a NAMED facet (#116), computed here rather than by
+ * `deriveFacets`.
+ *
+ * It cannot come from the shared derivation: that treats anything not explicitly
+ * named as a generic attribute and DROPS attributes with more than 20 distinct
+ * values as high-cardinality noise. A real tRPC app has far more procedures than
+ * that — the sibling app has 68 — so the facet would vanish on exactly the codebases
+ * this issue is about. Naming it exempts it from the cardinality cap, which is safe
+ * now only because #113 bounds the value list; before that, adding this facet would
+ * have made the output-limit blowout worse.
+ *
+ * `deriveFacets` itself is deliberately untouched: it is a hand-kept mirror of
+ * `@nextdog/ui`'s copy, guarded byte-for-byte by `facets-parity.test.ts`.
+ */
+function rpcProcedureFacet(events: SidecarEvent[]): Facet[] {
+  const counts = new Map<string, number>();
+  for (const e of events) {
+    const value = e.data.attributes?.[RPC_PROCEDURE_ATTR];
+    if (value === undefined || value === null || value === '') continue;
+    const key = String(value);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (counts.size === 0) return [];
+  return [
+    {
+      key: RPC_PROCEDURE_ATTR,
+      label: 'RPC Procedure',
+      values: [...counts.entries()]
+        .map(([value, count]) => ({ value, count }))
+        .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value)),
+    },
+  ];
+}
+
+/**
  * describe_telemetry — introspect the filterable surface so the agent can
  * discover valid `service:` / `route:` / attribute tokens before querying,
  * instead of guessing. Facets are derived from the SAME reduction the dashboard
@@ -1049,13 +1093,10 @@ export async function describeTelemetry(
   client: SidecarClient,
   args: DescribeTelemetryArgs = {},
 ): Promise<DescribeTelemetryResult> {
-  const [{ events, meta }, services] = await Promise.all([
-    loadEvents(client),
-    client.services(),
-  ]);
+  const [{ events, meta }, services] = await Promise.all([loadEvents(client), client.services()]);
 
   const valueLimit = Math.max(1, args.valueLimit ?? DEFAULT_FACET_VALUE_LIMIT);
-  const all = deriveFacets(events);
+  const all = [...deriveFacets(events), ...rpcProcedureFacet(events)];
   const selected = args.facet ? all.filter((f) => f.key === args.facet) : all;
 
   const facets: BoundedFacet[] = selected.map((f) => ({
@@ -1187,8 +1228,7 @@ export async function getRun(client: SidecarClient, args: GetRunArgs): Promise<G
   // span attribute, which only happens on instrumented SERVER request spans and
   // notably NOT on server-component page routes. The traffic happened, the spans
   // exist, and the run is empty anyway. Say so rather than let it read as a finding.
-  const finalMeta =
-    events.length === 0 ? withNotice(meta, notice('run_label_unmatched')) : meta;
+  const finalMeta = events.length === 0 ? withNotice(meta, notice('run_label_unmatched')) : meta;
 
   return { label: args.label, events, count: events.length, meta: finalMeta };
 }
