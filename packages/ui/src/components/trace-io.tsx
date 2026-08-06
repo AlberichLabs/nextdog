@@ -42,7 +42,10 @@ export function ExportButton({ events, meta, label, title, className }: ExportBu
       disabled={events.length === 0}
       title={
         title ??
-        `Download ${events.length} event${events.length === 1 ? '' : 's'} as a portable file`
+        // Credential headers are redacted on export (#60) but bodies are not
+        // (#114) — say so here, where the user decides to share the file.
+        `Download ${events.length} event${events.length === 1 ? '' : 's'} as a portable file. ` +
+          `Credential headers are redacted; request/response bodies are included as captured.`
       }
     >
       {text}

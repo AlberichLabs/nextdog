@@ -14,7 +14,15 @@ const SENSITIVE_HEADERS = new Set([
   'proxy-authorization',
 ]);
 
-function buildCurl(event: SSEEvent, includeSensitive: boolean): string {
+/**
+ * Build a curl command for a captured request.
+ *
+ * Exported for testing. "Safe" mode (`includeSensitive: false`) strips
+ * credential headers and cookies — but it has always pasted the request BODY
+ * verbatim, and a login body carries a password (#114). Stripping the body
+ * would defeat the purpose of a curl, so the copied text says what it carries.
+ */
+export function buildCurl(event: SSEEvent, includeSensitive: boolean): string {
   const attrs = event.data.attributes;
   const { method, url } = extractHttpMeta(attrs, event.data.name);
 
@@ -37,9 +45,11 @@ function buildCurl(event: SSEEvent, includeSensitive: boolean): string {
     parts.push(`  # cookies omitted (use Full mode to include)`);
   }
 
-  // Add body if present
+  // Add body if present. Included in BOTH modes — a curl without its body is
+  // not a reproduction — so annotate it rather than silently shipping secrets.
   const body = attrs['http.request.body'];
   if (body) {
+    parts.push(`  # request body as captured (verbatim — may contain credentials)`);
     parts.push(`  -d '${String(body)}'`);
   }
 
@@ -107,7 +117,7 @@ export function CopyCurl({ event }: CopyCurlProps) {
         type="button"
         className={styles.pill}
         onClick={() => copy('safe')}
-        title="Copy curl without cookies/auth headers"
+        title="Copy curl without cookies/auth headers (the request body is still included verbatim)"
       >
         {copied === 'safe' ? '✓ Copied' : 'Copy curl'}
       </button>
