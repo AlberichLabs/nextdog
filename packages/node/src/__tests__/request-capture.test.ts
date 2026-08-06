@@ -1,6 +1,6 @@
 import * as http from 'node:http';
 import * as zlib from 'node:zlib';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { getRequestMetadata, startRequestCapture } from '../request-capture';
 
 // Install the capture monkey-patch once for the whole suite.
@@ -316,5 +316,84 @@ describe('request body capture — App Router (Web Request) semantics', () => {
     if (meta.body === undefined) throw new Error('expected captured request body');
     expect(meta.body.length).toBeLessThanOrEqual(16 * 1024);
     expect(meta.body.length).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * Issue #114 — a login POST wrote the developer's password to
+ * `~/.nextdog/data/*.ndjson` in plaintext, with no way to turn that off.
+ *
+ * The posture (verbatim capture, no redaction by default) is deliberate, so the
+ * fix is an OPT-IN: these tests pin both halves — that the default is still
+ * byte-for-byte verbatim, and that one env var keeps the credential off disk.
+ */
+describe('opt-in body redaction (#114)', () => {
+  const ENV = 'NEXTDOG_REDACT_BODY_FIELDS';
+
+  afterEach(() => {
+    delete process.env[ENV];
+  });
+
+  /** Drive a login-shaped POST and hand back what capture recorded. */
+  async function driveLogin(path: string, body: string, contentType = 'application/json') {
+    await driveRequest({
+      method: 'POST',
+      path,
+      reqBody: body,
+      reqHeaders: { 'content-type': contentType },
+      handler: (req, res) => {
+        req.on('data', () => {});
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true,"accessToken":"eyJsecret"}');
+        });
+      },
+    });
+    return expectMeta('POST', path);
+  }
+
+  it('captures the password VERBATIM by default — the documented posture', async () => {
+    const meta = await driveLogin('/api/login-default', '{"email":"a@b.com","password":"hunter2"}');
+    expect(meta.body).toBe('{"email":"a@b.com","password":"hunter2"}');
+  });
+
+  it('keeps the password out of the captured request body when enabled', async () => {
+    process.env[ENV] = 'recommended';
+    const meta = await driveLogin('/api/login-redacted', '{"email":"a@b.com","password":"hunter2"}');
+    expect(meta.body).not.toContain('hunter2');
+    expect(meta.body).toContain('a@b.com');
+  });
+
+  it('redacts a form-encoded login body', async () => {
+    process.env[ENV] = 'password';
+    const meta = await driveLogin(
+      '/api/login-form',
+      'email=a%40b.com&password=hunter2',
+      'application/x-www-form-urlencoded',
+    );
+    expect(meta.body).not.toContain('hunter2');
+  });
+
+  it('redacts credential fields in the RESPONSE body too', async () => {
+    process.env[ENV] = 'recommended';
+    const meta = await driveLogin('/api/login-resp', '{"email":"a@b.com"}');
+    expect(meta.responseBody).not.toContain('eyJsecret');
+    expect(meta.responseBody).toContain('"ok":true');
+  });
+
+  it('honours a custom field list and ignores unlisted fields', async () => {
+    process.env[ENV] = 'ssn';
+    const meta = await driveLogin('/api/custom', '{"ssn":"123-45-6789","password":"hunter2"}');
+    expect(meta.body).not.toContain('123-45-6789');
+    // `password` was NOT in the list — no magic, no guessing.
+    expect(meta.body).toContain('hunter2');
+  });
+
+  it('withholds an unparseable (multipart) body that carries a configured field', async () => {
+    process.env[ENV] = 'password';
+    const multipart =
+      '------b\r\nContent-Disposition: form-data; name="password"\r\n\r\nhunter2\r\n------b--';
+    const meta = await driveLogin('/api/multipart', multipart, 'multipart/form-data; boundary=----b');
+    expect(meta.body).not.toContain('hunter2');
   });
 });
