@@ -29,6 +29,13 @@ function warnExportFailureOnce(): void {
  * localhost, so this is not egress. Those headers are redacted only at the
  * egress boundary (trace export + the MCP server), never stripped at capture.
  * The canonical list of what's sensitive lives in `./sensitive-headers`.
+ *
+ * BODIES are different (issue #114). They have no Replay requirement, so the
+ * store-but-don't-egress bargain does not apply to them: by default they are
+ * captured verbatim end-to-end, and `NEXTDOG_REDACT_BODY_FIELDS` opts into
+ * redacting named fields at CAPTURE time (see `./redact-body`). Anything that
+ * reaches this exporter has already been through that filter, so there is
+ * nothing for the exporter to do — which is the point of doing it upstream.
  */
 
 const SPAN_KIND_MAP: Record<number, string> = {

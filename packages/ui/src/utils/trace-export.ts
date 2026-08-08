@@ -31,12 +31,29 @@ export interface ExportMeta {
   traceId?: string;
 }
 
+/**
+ * Plain-language disclosure written into every export (issue #114).
+ *
+ * An export is the moment a capture leaves the machine — attached to a bug
+ * report, dropped in a chat. Credential HEADERS are redacted here (#60), but
+ * request/response BODIES are written out exactly as captured, and a login POST
+ * body contains a password. Saying so on the file itself is the cheapest way to
+ * make that legible to whoever opens it next.
+ */
+export const EXPORT_NOTICE =
+  'Credential headers (authorization, cookie, x-api-key, …) were redacted from this file. ' +
+  'Request and response bodies are included AS CAPTURED and may contain passwords, tokens, ' +
+  'or personal data. Review before sharing. To keep credential fields out of captures in the ' +
+  'first place, set NEXTDOG_REDACT_BODY_FIELDS=recommended.';
+
 /** The on-disk file shape. Header fields first, events last. */
 export interface ExportEnvelope extends ExportMeta {
   nextdog: typeof EXPORT_MARKER;
   version: number;
   /** Epoch ms the file was produced. */
   exportedAt: number;
+  /** Human-readable disclosure of what this file does and does not redact (#114). */
+  notice: string;
   /** Count of events, for a quick truncation/sanity check on import. */
   eventCount: number;
   events: SSEEvent[];
@@ -52,6 +69,10 @@ export type ParseResult =
  * redactor ({@link redactEventsForExport}) — credential headers captured for
  * Replay are stripped by default so tokens never leave the machine (#60).
  * Everything else round-trips verbatim, so import remains a pure inverse.
+ *
+ * Bodies are among the things that round-trip verbatim, which is the point of
+ * an export and also a disclosure obligation — hence {@link EXPORT_NOTICE} on
+ * the envelope (#114).
  */
 export function serializeExport(events: SSEEvent[], meta: ExportMeta): string {
   const safeEvents = redactEventsForExport(events);
@@ -59,6 +80,7 @@ export function serializeExport(events: SSEEvent[], meta: ExportMeta): string {
     nextdog: EXPORT_MARKER,
     version: EXPORT_VERSION,
     exportedAt: Date.now(),
+    notice: EXPORT_NOTICE,
     kind: meta.kind,
     ...(meta.traceId ? { traceId: meta.traceId } : {}),
     eventCount: safeEvents.length,
@@ -176,6 +198,7 @@ export function parseImport(text: string): ParseResult {
     nextdog: EXPORT_MARKER,
     version: env.version,
     exportedAt: typeof env.exportedAt === 'number' ? env.exportedAt : Date.now(),
+    notice: typeof env.notice === 'string' ? env.notice : EXPORT_NOTICE,
     kind: env.kind === 'view' ? 'view' : 'trace',
     ...(typeof env.traceId === 'string' ? { traceId: env.traceId } : {}),
     eventCount: typeof env.eventCount === 'number' ? env.eventCount : events.length,

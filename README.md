@@ -27,7 +27,7 @@ NextDog gives you **local observability** for your app during development. It ca
 - **Logs** — `console.debug/log/info/warn/error` captured with trace correlation
 - **Database queries** — `pg` / `mysql2` calls auto-traced as child spans with the SQL statement (param **values** elided by default)
 - **Outbound HTTP** — `fetch` / `http` calls auto-traced as child spans
-- **Request & response bodies** — captured for the request detail pane (auth headers stored locally for Replay, redacted from export + MCP)
+- **Request & response bodies** — captured verbatim for the request detail pane (auth *headers* stored locally for Replay, redacted from export + MCP; body fields are verbatim unless you set `NEXTDOG_REDACT_BODY_FIELDS`)
 - **Trace Waterfall** — click any request to see the full span hierarchy
 - **Attribute Filtering** — Datadog-style search with `!` (NOT), `OR`, click-to-filter
 - **Export / Import** — save a trace or the current view to a portable file and re-open it later
@@ -175,6 +175,22 @@ NextDog is a development-time APM, and like any APM it captures a lot. Here is e
 
 **Auth tokens — store locally, redact on egress.** Credential-bearing headers (`authorization`, `proxy-authorization`, `x-api-key`, `x-auth-token`, `cookie`, `set-cookie`) are captured and **stored verbatim in `~/.nextdog/data`** and shown in the local dashboard. This is what lets one-click **Replay** re-authenticate against your own endpoints. `~/.nextdog/data` and the dashboard are on your machine, so this is not egress. Those same headers are **redacted by default at every egress boundary** — both **trace export** and the **MCP server** — by a single shared redactor, so credentials never leave the machine. A raw token only ever flows from disk to the original endpoint, server-side, during Replay.
 
+**Bodies are stored verbatim — including credential fields.** The header rule above covers *headers*. Request and response **bodies** are stored exactly as captured, everywhere: `~/.nextdog/data`, the dashboard, trace exports, and the MCP server. That means a login `POST` writes `{"password":"…"}` to disk in plaintext NDJSON, and a login response writes the token it minted. This is deliberate — fidelity is the whole point of a debugger, and a tool that guesses which of your fields are secret and quietly mangles them is one you cannot trust with the payload you are actually debugging. But it is worth knowing before you attach an export to a bug report.
+
+If you would rather those fields never hit disk, redaction is **one line, and it applies at capture time** — the value is replaced before it reaches the sidecar, so the store, the dashboard, exports, and the MCP all see the redacted version:
+
+```bash
+# .env.local — the suggested list (password, token, secret, otp, apiKey, …)
+NEXTDOG_REDACT_BODY_FIELDS=recommended
+
+# …or name exactly the fields you care about
+NEXTDOG_REDACT_BODY_FIELDS=password,newPassword,ssn
+```
+
+It is **off by default**, matched case-insensitively against field names, and works on `application/json` and `application/x-www-form-urlencoded` bodies, which is where credentials realistically live. For a body it cannot parse (multipart, an RSC payload, or a body severed by the 16 KB cap) per-field redaction is impossible, so if a configured name appears anywhere in it NextDog withholds **the whole body** and says so — loudly wrong beats quietly leaking. Bodies that parse cleanly are never subject to that substring check, so `{"message":"your password was changed"}` survives intact. When nothing matches, the body is returned byte-identical — enabling redaction never reformats a payload.
+
+Note this does **not** cover credential *headers*, which stay verbatim on disk on purpose so Replay can re-authenticate, and are already redacted at every egress boundary.
+
 **Storage.** Telemetry is written to `~/.nextdog/data` as hourly NDJSON files, retained ~24 hours, then deleted. It stays **local to your machine** — there is no NextDog account, server, or cloud. NextDog is **dev-only and inert unless `NODE_ENV=development`**: in any other environment the adapter returns your config unchanged and registers nothing.
 
 **Egress.** By default **nothing leaves your machine** — telemetry flows from your dev server to the local sidecar on `localhost:6789` and the dashboard reads it back, all on `localhost`.
@@ -235,6 +251,7 @@ module.exports = withNextDog(nextConfig, {
 | `NEXTDOG_URL` | `http://localhost:6789` | Sidecar bind address |
 | `NEXTDOG_DATA_DIR` | `~/.nextdog/data` | NDJSON storage directory |
 | `NEXTDOG_UI_DIR` | auto-resolved | Path to UI dist (overrides built-in) |
+| `NEXTDOG_REDACT_BODY_FIELDS` | *(unset — off)* | Comma-separated field names to redact from request/response bodies **at capture time**. Use `recommended` for the suggested list. See [What NextDog captures](#what-nextdog-captures--where-it-goes). |
 
 ### Production Safety
 

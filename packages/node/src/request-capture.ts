@@ -7,6 +7,7 @@
  * in the exporter (since the OTel active span is not available at request time).
  */
 import * as http from 'node:http';
+import { bodyRedactionFields, redactBody, WITHHELD } from './redact-body';
 import { createRequestContext, requestContextStorage } from './request-context';
 
 export interface RequestMetadata {
@@ -128,10 +129,16 @@ function captureBody(req: http.IncomingMessage, metadata: RequestMetadata): void
   let size = 0;
   const originalPush = req.push;
 
+  const contentType = String(req.headers['content-type'] ?? '');
+
   const finalizeBody = (): void => {
     if (chunks.length === 0) return;
     const body = Buffer.concat(chunks).toString('utf-8');
-    metadata.body = body.length > MAX_BODY_SIZE ? body.slice(0, MAX_BODY_SIZE) : body;
+    const capped = body.length > MAX_BODY_SIZE ? body.slice(0, MAX_BODY_SIZE) : body;
+    // Redact BEFORE the value is handed to the exporter — a credential that
+    // reaches `~/.nextdog/data` has already leaked (#114). Off by default:
+    // with no configured fields this is the identity function.
+    metadata.body = redactBody(capped, bodyRedactionFields(), contentType);
     chunks.length = 0;
   };
 
@@ -229,7 +236,11 @@ function captureResponse(res: http.ServerResponse, metadata: RequestMetadata): v
       metadata.responseBody = `[binary ${contentType} response, ${size} bytes — not captured]`;
     } else {
       const body = Buffer.concat(chunks).toString('utf-8');
-      metadata.responseBody = overflowed ? `${body}\n... (truncated)` : body;
+      // Same opt-in capture-time redaction as the request body (#114): a login
+      // RESPONSE routinely carries the freshly minted token.
+      const redacted = redactBody(body, bodyRedactionFields(), contentType) ?? body;
+      metadata.responseBody =
+        overflowed && redacted !== WITHHELD ? `${redacted}\n... (truncated)` : redacted;
     }
   };
 

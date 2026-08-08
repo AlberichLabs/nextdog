@@ -230,3 +230,27 @@ describe('exportFilename', () => {
     expect(exportFilename({ kind: 'view' })).toMatch(/^nextdog-view.*\.json$/);
   });
 });
+
+/**
+ * Issue #114 — an export is the moment a capture leaves the machine. Credential
+ * HEADERS are redacted here (#60), but BODIES are written out as captured, and
+ * nothing on the file or the button said so. A developer about to attach an
+ * export to a bug report should be able to see what is in it.
+ */
+describe('export discloses that bodies are verbatim (#114)', () => {
+  it('carries a human-readable notice in the envelope', () => {
+    const parsed = JSON.parse(serializeExport([span('t1', 's1')], { kind: 'trace', traceId: 't1' }));
+    expect(typeof parsed.notice).toBe('string');
+    expect(parsed.notice.toLowerCase()).toContain('bod');
+    // It must name the actual asymmetry: headers redacted, bodies as captured.
+    expect(parsed.notice.toLowerCase()).toContain('header');
+  });
+
+  it('still round-trips through parseImport with the notice present', () => {
+    const text = serializeExport([span('t1', 's1')], { kind: 'trace', traceId: 't1' });
+    const result = parseImport(text);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('expected a successful import');
+    expect(result.events).toHaveLength(1);
+  });
+});

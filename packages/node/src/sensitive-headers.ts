@@ -14,6 +14,10 @@
  * `filter-query.ts` duplication convention). Parity tests pin the equivalence.
  *
  * Names are lowercase; callers compare against `name.toLowerCase()`.
+ *
+ * Scope note (issue #114): this list is about HEADERS only. Credential fields
+ * inside request/response BODIES are governed separately by `./redact-body`,
+ * which is opt-in and runs at capture time rather than at egress.
  */
 export const SENSITIVE_HEADERS: ReadonlySet<string> = new Set([
   'authorization',
