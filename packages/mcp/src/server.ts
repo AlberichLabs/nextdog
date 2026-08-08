@@ -249,8 +249,10 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
       title: 'Aggregate telemetry',
       description:
         'Count events grouped by a field (route, status, statusCode, service, level, method, ' +
-        'name, kind, or any attribute), optionally narrowed by a search_logs filter and a ' +
-        'recent time window. E.g. groupBy "route" over "status:ERROR" gives errors per route.',
+        'name, kind, rpc.procedure, or any attribute), optionally narrowed by a search_logs ' +
+        'filter and a recent time window. E.g. groupBy "route" over "status:ERROR" gives errors ' +
+        'per route. On tRPC apps, route is the resolved procedure path (/api/trpc/auth.login), ' +
+        'not the catch-all mount, so grouping does not collapse to one row.',
       inputSchema: {
         groupBy: z.string().describe('Field to group by (e.g. "route", "statusCode", "service")'),
         filter: z.string().optional().describe('search_logs filter grammar to narrow first'),
@@ -305,12 +307,23 @@ export function createMcpServer(opts: CreateServerOptions = {}): McpServer {
       title: 'Describe telemetry surface',
       description:
         'Introspect the filterable surface before querying: returns the known services plus ' +
-        'facets (route, status, level, and bounded custom attributes) with observed values and ' +
-        'counts. Use it to discover valid service:/route:/attribute tokens for search_logs, ' +
-        'aggregate, and assert instead of guessing. Sensitive/high-cardinality keys are omitted.',
-      inputSchema: {},
+        'facets (route, status, level, rpc.procedure, and bounded custom attributes) with ' +
+        'observed values and counts. Use it to discover valid service:/route:/attribute tokens ' +
+        'for search_logs, aggregate, and assert instead of guessing. Sensitive/high-cardinality ' +
+        'keys are omitted. Values are capped per facet to stay inside the tool-output limit — ' +
+        'counts and totalValues stay exact; narrow with facet or raise valueLimit to see more.',
+      inputSchema: {
+        facet: z
+          .string()
+          .optional()
+          .describe('Return only this facet key (e.g. "route", "rpc.procedure")'),
+        valueLimit: z
+          .number()
+          .optional()
+          .describe('Max values per facet (default 20); counts remain exact'),
+      },
     },
-    () => run(() => describeTelemetry(client)),
+    (args) => run(() => describeTelemetry(client, args)),
   );
 
   server.registerTool(

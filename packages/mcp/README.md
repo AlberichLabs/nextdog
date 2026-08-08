@@ -21,6 +21,72 @@ cost. Read-only: it never mutates sidecar state.
 | `search_logs` | Search telemetry with the **same Datadog-style grammar the dashboard search bar uses** — `level:error`, `service:web`, `status:ERROR`, `route:/api`, `!` / `-` negation, `OR` groups, free text. Logs only by default; set `includeSpans: true` to also match spans. |
 | `get_errors` | Recent error spans (status `ERROR` or HTTP ≥ 500) with captured stack traces. Optional `service`, `withinMinutes`, `limit`. The returned `timestamp` is when the request **started**. |
 
+### tRPC and other catch-all mounts
+
+On Next.js App Router every tRPC procedure is served by one catch-all handler, so
+Next names every span after the route **pattern** — `/api/trpc/[trpc]`. Left alone,
+an entire API groups into a single row and route-based analysis stops working.
+
+NextDog resolves those automatically. A span whose route pattern contains a
+`[trpc]` / `[...trpc]` segment is attributed by the **procedure** already present in
+`http.target`:
+
+| Field | Value |
+| --- | --- |
+| `route` | `/api/trpc/auth.login` (was `/api/trpc/[trpc]`) |
+| `rpc.procedure` | `auth.login` |
+| `http.route.pattern` | `/api/trpc/[trpc]` — what Next actually matched, preserved |
+
+So `aggregate` by `route` or by `rpc.procedure` gives one row per operation,
+`search_logs route:auth.login` selects a single procedure, and span names read
+`POST /api/trpc/auth.login`.
+
+**Nothing to configure, and no effect on non-tRPC apps.** Only a placeholder named
+`trpc` is treated as an RPC mount. Ordinary dynamic segments are left exactly as
+they are — `/users/[id]` stays `/users/[id]` and does **not** explode into
+`/users/1`, `/users/2`, … For `/users/[id]` the pattern is the operation and the
+segment is data; for `/api/trpc/[trpc]` the segment *is* the operation. That is the
+whole distinction, and it is why the rule keys on the placeholder name rather than
+resolving every dynamic segment.
+
+A batched tRPC call keeps its comma-joined procedure list, because it genuinely was
+one HTTP request carrying several procedures.
+
+### Trusting an empty result (`meta`)
+
+**An error is never reported as an empty result.** If the sidecar cannot be reached,
+every tool raises a tool error — it never returns `[]`. Empty means *I looked and
+there was nothing*; an error means *I could not look*.
+
+Some empty answers are still not findings, though, because the sidecar answered but
+had nothing useful to answer with. So **every event-reading tool returns a `meta`
+block**:
+
+| Field | Meaning |
+| --- | --- |
+| `eventsScanned` | Events examined before filtering. **`0` means an empty result says nothing about your query.** |
+| `observedFrom` / `observedTo` | Epoch-ms bounds of the data actually examined. |
+| `sidecarUptimeSec` | Sidecar process uptime, to sanity-check any answer. |
+| `notices` | Structural reasons this result may not mean what it looks like. |
+
+`notices` is the discriminator:
+
+- **empty result + `notices: []`** → a trustworthy negative. The thing really is not there.
+- **empty result + notices** → not a finding. Read the notice and re-query.
+
+Notice codes: `no_data_in_window` (nothing was captured at all),
+`sidecar_restarted_within_window` (your window predates the sidecar's own start, so
+part of it was never observed — see [idle shutdown](#if-the-sidecar-disappears-mid-session-idle-shutdown)),
+`run_label_unmatched` (a run label matched nothing, often because the request was
+never stamped), `results_truncated` (output capped; counts are still exact).
+
+Genuine negatives stay clean — if every empty answer were flagged, the flag would
+carry no information.
+
+> `assert` is where this matters most: `expect: { exists: false }` **passes** on an
+> empty result, so a sidecar holding no telemetry makes every absence-assertion pass.
+> Check `meta.notices` before trusting a green light.
+
 ### Time semantics
 
 Every tool that orders results or takes a `withinMinutes` window resolves time as
@@ -67,6 +133,26 @@ reachable, every tool returns a clear error telling you to start your dev server
 (it does not crash the agent).
 
 Set `NEXTDOG_URL` to point at a non-default address.
+
+### If the sidecar disappears mid-session (idle shutdown)
+
+The sidecar is a **separate process from your dev server, with its own lifecycle**.
+It self-shuts-down after 60s of inactivity. Reading through this MCP server counts
+as activity, so an ordinary session keeps it alive — but a long silent pause with no
+queries, no traffic and no open dashboard can still let the window elapse.
+
+If tools start failing to connect partway through a session, that is the likely
+cause. Restart your dev server to respawn the sidecar, and disable the timer for the
+rest of the session:
+
+```bash
+NEXTDOG_IDLE_MS=0 pnpm dev
+```
+
+A connection failure is reported as a **tool error**, never as an empty result — an
+empty result always means "I looked and there was nothing", never "I could not
+look". See `meta.notices` on every tool result for the weaker version of the same
+signal (e.g. telemetry that predates a sidecar restart).
 
 > **Reading history after the dev server stops** — NextDog also persists telemetry
 > as NDJSON at `~/.nextdog/data` (24h retention). A FileStore-direct fallback that
